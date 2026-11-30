@@ -9,9 +9,9 @@ use crate::{
 };
 use num_complex::{Complex, Complex32, Complex64};
 
-// Range factors, mode amplitudes and finished rows are held for blocks of at
-// most this many values (1 MiB of complex doubles), so memory stays near a
-// direct march; larger tables gain little.
+// Range factors and mode amplitudes are held for blocks of at most this many
+// values (1 MiB of complex doubles), so memory stays near a direct march;
+// larger tables gain little. Receiver rows write directly into the result.
 const TABLE_VALUES: usize = 1 << 16;
 // Eight f64 complex sums leave room for interpolation in AVX2's registers.
 const ADIABATIC_RANGE_LANES: usize = 8;
@@ -289,7 +289,7 @@ fn solve_field_with_limit(
 }
 
 /// The pressure of every source block, holding at most about `table_values`
-/// per-range modal terms or pressures at once; the size never changes the result.
+/// per-range modal terms per table; the size never changes the result.
 fn synthesize(
     case: &FieldCase,
     modes: &[ModeSet],
@@ -373,53 +373,46 @@ fn interpolate(left: Complex32, right: Complex32, w: f64) -> Complex32 {
     single(double(left) + w * double(right - left))
 }
 
-/// Fill a block of `len` ranges from `start`, one receiver depth per work item
-/// and at most about `table_values` pressures held at once. Each row samples
-/// its depth once per profile, then evaluates every range of the block.
-fn fill_rows<R: IntoIterator<Item = Complex64>>(
+/// Fill a block of `len` ranges from `start` directly in the result, with one
+/// ordered map over receiver depths, grouping short rows to amortize bookkeeping.
+/// Each row samples its depth once per profile, then evaluates every range of the
+/// block. Callers discard pressure on error.
+fn fill_rows(
     pressure: &mut [Complex64],
     depths: &[f64],
     range_count: usize,
     (start, len): (usize, usize),
-    table_values: usize,
     mode_count: usize,
-    row: impl Fn(f64) -> R + Sync,
+    row: impl Fn(f64, &mut [Complex64]) + Sync,
 ) -> Result<(), DiagnosticReport> {
-    let batch = (table_values / len).max(1);
+    debug_assert_eq!(pressure.len(), depths.len() * range_count);
+    let fill = |(&depth, output): (&f64, &mut [Complex64])| {
+        crate::cancellation::check()?;
+        row(depth, &mut output[start..][..len]);
+        Ok(())
+    };
+    if crate::parallelism::threads() == 1 {
+        return depths
+            .iter()
+            .zip(pressure.chunks_mut(range_count))
+            .try_for_each(fill);
+    }
     // Two profile samples and one modal sum at every range.
     let row_work = len.saturating_mul(mode_count.max(1)).saturating_mul(3);
-    for (batch_index, depths) in depths.chunks(batch).enumerate() {
-        if crate::parallelism::threads() == 1 {
-            let mut result = Ok(());
-            for (offset, &depth) in depths.iter().enumerate() {
-                if let Err(report) = crate::cancellation::check() {
-                    // Like the map, check the whole batch and report its first error.
-                    result = result.and(Err(report));
-                    continue;
-                }
-                let iz = batch_index * batch + offset;
-                let output = &mut pressure[iz * range_count + start..][..len];
-                for (value, pressure) in row(depth).into_iter().zip(output) {
-                    *pressure = value;
-                }
-            }
-            result?;
-            continue;
-        }
-        let rows = crate::parallelism::map(
-            depths.len(),
-            depths.len().saturating_mul(row_work),
-            |index| {
-                crate::cancellation::check()?;
-                Ok(row(depths[index]).into_iter().collect::<Vec<_>>())
-            },
-        );
-        for (offset, values) in rows.into_iter().enumerate() {
-            let iz = batch_index * batch + offset;
-            pressure[iz * range_count + start..][..len].copy_from_slice(&values?);
-        }
-    }
-    Ok(())
+    let group = (crate::parallelism::INLINE_WORK / row_work.max(1)).max(1);
+    let groups = depths
+        .chunks(group)
+        .zip(pressure.chunks_mut(group.saturating_mul(range_count)));
+    crate::parallelism::try_for_each(
+        groups,
+        depths.len().saturating_mul(row_work),
+        |(depths, output)| {
+            depths
+                .iter()
+                .zip(output.chunks_mut(range_count))
+                .try_for_each(fill)
+        },
+    )
 }
 
 /// One same-profile group; padding is charged to the table, not the output.
@@ -737,9 +730,14 @@ fn adiabatic(
             &first.receiver_depths_m,
             range_count,
             (start, len),
-            table_values,
             largest,
-            |depth| adiabatic_row(&groups, &factors, modes, depth, incoherent),
+            |depth, output| {
+                for (value, pressure) in
+                    adiabatic_row(&groups, &factors, modes, depth, incoherent).zip(output)
+                {
+                    *pressure = value;
+                }
+            },
         )?;
     }
     Ok(())
@@ -777,10 +775,10 @@ fn coupled_row(
     modes: &[ModeSet],
     first: &Case,
     depth: f64,
-) -> Vec<Complex64> {
+    output: &mut [Complex64],
+) {
     let mut profile = None;
     let mut shapes = Vec::new();
-    let mut values = Vec::with_capacity(groups.iter().map(|g| g.len).sum());
     let finish = |sum: Complex32, range: f64| {
         double(
             if first.source_geometry == SourceGeometry::Point && range != 0.0 {
@@ -798,13 +796,14 @@ fn coupled_row(
             shapes = set.modes.iter().map(|mode| sample_at(mode, at)).collect();
         }
         let ranges = &first.receiver_ranges_m[group.start..][..group.len];
+        let values = &mut output[group.start - groups[0].start..][..group.len];
         match amplitudes {
             RangeValues::Scalar(table) => {
                 let count = table.len() / group.len;
                 for (i, &range) in ranges.iter().enumerate() {
                     let terms = &table[i * count..(i + 1) * count];
                     let sum = terms.iter().zip(&shapes).map(|(a, shape)| a * shape).sum();
-                    values.push(finish(sum, range));
+                    values[i] = finish(sum, range);
                 }
             }
             RangeValues::Lanes(table) => {
@@ -818,12 +817,11 @@ fn coupled_row(
                     }
                 }
                 for (lane, &range) in ranges.iter().enumerate() {
-                    values.push(finish(Complex32::new(re[lane], im[lane]), range));
+                    values[lane] = finish(Complex32::new(re[lane], im[lane]), range);
                 }
             }
         }
     }
-    values
 }
 
 #[allow(clippy::too_many_lines)]
@@ -897,9 +895,8 @@ fn coupled(
             &first.receiver_depths_m,
             range_count,
             block,
-            table_values,
             largest,
-            |depth| coupled_row(&groups, &amplitudes, modes, first, depth),
+            |depth, output| coupled_row(&groups, &amplitudes, modes, first, depth, output),
         )?;
     }
     Ok(())
@@ -1148,7 +1145,7 @@ fn table_size_never_changes_the_range_dependent_field() {
         let case = FieldCase::new(profiles, field.ranges_m, field.propagation).unwrap();
         let expected = solve_field(&case).unwrap();
         let largest = expected.modes.iter().map(|m| m.modes.len()).max().unwrap();
-        // One value per table puts each range and each receiver depth in a block of its own.
+        // One value per table puts each range in a block of its own.
         for table_values in [1, 2, largest, 3 * largest + 1] {
             let pressure = synthesize(
                 &case,
@@ -1178,7 +1175,7 @@ mod range_lane_tests {
     }
 
     #[test]
-    fn direct_and_collected_rows_keep_pressure_bits_and_block_offsets() {
+    fn direct_and_parallel_rows_keep_pressure_bits_and_block_offsets() {
         let depths = [1.0, 2.0, 3.0, 4.0, 5.0];
         let mut expected = vec![Complex64::new(-1.0, -0.0); 7 * depths.len()];
         for (iz, depth) in depths.into_iter().enumerate() {
@@ -1188,27 +1185,28 @@ mod range_lane_tests {
             }
         }
         for threads in [1, 4] {
-            for budget in [1, 7, TABLE_VALUES] {
-                let mut pressure = vec![Complex64::new(-1.0, -0.0); expected.len()];
-                crate::parallelism::with_threads(NonZeroUsize::new(threads).unwrap(), || {
-                    fill_rows(
-                        &mut pressure,
-                        &depths,
-                        7,
-                        (2, 3),
-                        budget,
-                        usize::MAX,
-                        |depth| (0..3).map(move |ir| Complex64::new(depth, f64::from(ir))),
-                    )
-                    .unwrap();
-                });
-                assert_eq!(bits(&pressure), bits(&expected));
-            }
+            let mut pressure = vec![Complex64::new(-1.0, -0.0); expected.len()];
+            crate::parallelism::with_threads(NonZeroUsize::new(threads).unwrap(), || {
+                fill_rows(
+                    &mut pressure,
+                    &depths,
+                    7,
+                    (2, 3),
+                    usize::MAX,
+                    |depth, output| {
+                        for (ir, value) in (0..3).zip(output) {
+                            *value = Complex64::new(depth, f64::from(ir));
+                        }
+                    },
+                )
+                .unwrap();
+            });
+            assert_eq!(bits(&pressure), bits(&expected));
         }
     }
 
     #[test]
-    fn direct_and_collected_rows_keep_cancellation_before_the_next_row() {
+    fn direct_and_grouped_rows_keep_cancellation_before_the_next_row() {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -1218,17 +1216,18 @@ mod range_lane_tests {
             let mut pressure = vec![Complex64::new(-1.0, 0.0); 6];
             let report = crate::cancellation::with_token(token.clone(), || {
                 crate::parallelism::with_threads(NonZeroUsize::new(threads).unwrap(), || {
-                    // Tiny work stays inline even with a parallel budget.
+                    // Tiny rows share one remainder group, inline even with a parallel budget.
                     fill_rows(
                         &mut pressure,
                         &[1.0, 2.0, 3.0],
                         2,
                         (0, 2),
-                        TABLE_VALUES,
                         1,
-                        |depth| {
-                            token.store(true, Ordering::Relaxed);
-                            [Complex64::new(depth, 0.0); 2]
+                        |depth, output| {
+                            if depth >= 2.0 {
+                                token.store(true, Ordering::Relaxed);
+                            }
+                            output.fill(Complex64::new(depth, 0.0));
                         },
                     )
                 })
@@ -1237,9 +1236,107 @@ mod range_lane_tests {
             assert_eq!(report.diagnostics()[0].code, "KR0304");
             let mut expected = vec![Complex64::new(-1.0, 0.0); 6];
             expected[..2].fill(Complex64::new(1.0, 0.0));
+            expected[2..4].fill(Complex64::new(2.0, 0.0));
             assert_eq!(bits(&pressure), bits(&expected));
             assert!(!crate::cancellation::cancelled());
         }
+    }
+
+    #[test]
+    fn parallel_row_groups_keep_ownership_offsets_bits_and_remainder() {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        let depths: Vec<_> = (0..65).map(f64::from).collect();
+        let sentinel = Complex64::new(-1.0, -0.0);
+        for mode_count in [1024, 4096] {
+            let group = (crate::parallelism::INLINE_WORK / (5 * mode_count * 3)).max(1);
+            assert_eq!(group, if mode_count == 1024 { 2 } else { 1 });
+            let mut pressure = vec![sentinel; depths.len() * 11];
+            let calls = Mutex::new(Vec::new());
+            let token = Arc::new(AtomicBool::new(false));
+            crate::cancellation::with_token(token.clone(), || {
+                crate::parallelism::with_threads(NonZeroUsize::new(4).unwrap(), || {
+                    // Above INLINE_WORK: four groups must run together, including g > 1.
+                    fill_rows(
+                        &mut pressure,
+                        &depths,
+                        11,
+                        (3, 5),
+                        mode_count,
+                        |depth, output| {
+                            assert_eq!(crate::parallelism::threads(), 1);
+                            assert!(Arc::ptr_eq(
+                                &crate::cancellation::current().unwrap(),
+                                &token
+                            ));
+                            calls
+                                .lock()
+                                .unwrap()
+                                .push((depth, std::thread::current().id()));
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            while calls.lock().unwrap().len() < 4 {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "groups did not run in parallel"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            for (range, value) in (0..5).zip(output) {
+                                *value = Complex64::new(depth, f64::from(range));
+                            }
+                        },
+                    )
+                    .unwrap();
+                });
+            });
+            let mut calls = calls.into_inner().unwrap();
+            calls.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(
+                calls.iter().map(|&(depth, _)| depth).collect::<Vec<_>>(),
+                depths,
+                "each row is evaluated exactly once, including the remainder"
+            );
+            for rows in calls.chunks(group) {
+                assert!(
+                    rows.iter().all(|&(_, thread)| thread == rows[0].1),
+                    "a contiguous group belongs to one worker"
+                );
+            }
+            let first_workers: std::collections::HashSet<_> =
+                (0..4).map(|index| calls[index * group].1).collect();
+            assert_eq!(
+                first_workers.len(),
+                4,
+                "heavy rows must remain separate items"
+            );
+            for (iz, &depth) in depths.iter().enumerate() {
+                for column in 0..11 {
+                    let expected = if (3..8).contains(&column) {
+                        Complex64::new(depth, f64::from(u32::try_from(column - 3).unwrap()))
+                    } else {
+                        sentinel
+                    };
+                    assert_eq!(bits(&pressure[iz * 11 + column..][..1]), bits(&[expected]));
+                }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn short_pressure_buffer_is_rejected_before_evaluating_rows() {
+        crate::parallelism::with_threads(NonZeroUsize::new(4).unwrap(), || {
+            fill_rows(
+                &mut [Complex64::new(0.0, 0.0); 4],
+                &[1.0, 2.0, 3.0],
+                2,
+                (0, 2),
+                1,
+                |_, _| panic!("row evaluated before buffer length check"),
+            )
+            .unwrap();
+        });
     }
 
     #[test]
@@ -1478,9 +1575,15 @@ mod range_lane_tests {
                     &first.receiver_depths_m,
                     range_count,
                     block,
-                    table_values,
                     largest,
-                    |depth| adiabatic_row(&steps, modes, depth, incoherent),
+                    |depth, output| {
+                        for (value, pressure) in adiabatic_row(&steps, modes, depth, incoherent)
+                            .into_iter()
+                            .zip(output)
+                        {
+                            *pressure = value;
+                        }
+                    },
                 )?;
             }
             Ok(())
@@ -1705,10 +1808,15 @@ mod range_lane_tests {
                                     &depths,
                                     ranges.len(),
                                     (0, ranges.len()),
-                                    TABLE_VALUES,
                                     usize::MAX,
-                                    |depth| {
-                                        adiabatic_row(&groups, &factors, &modes, depth, incoherent)
+                                    |depth, output| {
+                                        for (value, pressure) in adiabatic_row(
+                                            &groups, &factors, &modes, depth, incoherent,
+                                        )
+                                        .zip(output)
+                                        {
+                                            *pressure = value;
+                                        }
                                     },
                                 )
                                 .unwrap();
