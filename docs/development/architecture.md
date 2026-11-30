@@ -182,14 +182,20 @@ stays on the calling thread:
   workers for elastic media, hold one mode at a time.
   Range-independent FIELD tabulates each mode's amplitude, receiver offset and
   range phase once, then computes rows of receivers in parallel with the same
-  operations per modal term. Eight ranges share each modal loop, with one running
+  operations per modal term. Sixteen ranges share each modal loop, with one running
   total per range, which the compiler packs without changing any sum. The phase
   and amplitude tables hold about a million modal terms at most, in blocks of
   ranges and sources.
   Range-dependent FIELD reuses each profile's receiver-depth brackets. Coupled
   boundary projection maps ordered chunks of 16 output modes when its modal-term
   work repays thread starts; each mode keeps its depth and tail sums in order.
-  The range march and amplitude advances remain sequential.
+  The range march and amplitude advances remain sequential. Each range block
+  fills all receiver depths through one ordered map, writing disjoint rows
+  directly into the result instead of collecting and copying batches of rows.
+  Short rows share contiguous work items sized by estimated modal work, avoiding
+  per-depth scheduling overhead on tall, narrow grids. Cancellation is checked
+  before every row, including within an item. Modal tables stay bounded; a failed
+  solve discards the entire pressure buffer.
 - **KRAKEN frequency blocks and profiles** carry the previous mode count forward.
   Real KRAKEN's searches with finite elastic layers read it as their first root
   limit, so those sequences run in order. So do those with an elastic surface

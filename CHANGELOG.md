@@ -7,6 +7,23 @@ in the [interface contract](docs/development/interface-contract.md).
 
 ## Unreleased
 
+- **Faster multi-threaded range-dependent KRAKEN FIELD.** Each range block now
+  evaluates all receiver depths in one ordered parallel map and writes pressures
+  directly into the result, instead of splitting depths into batches of
+  collected rows and copying them back on the calling thread. Short rows share
+  contiguous work items sized by estimated modal work, avoiding per-depth
+  scheduling overhead on tall, narrow grids. Solver-only timings (indicative,
+  default build): on an Intel Core i5-14600KF under WSL2, the Gulf adiabatic
+  and coupled examples run 1.09–1.11 times faster at 4 threads, 1.28 at 12 and
+  1.39–1.43 at 20 (1.37 at 20 threads on a 100,000-depth tall grid); on native
+  Windows on the same machine, Gulf runs 1.08–1.09 times faster at 4 threads
+  and 1.21 at 20 (1.27–1.31 at 12–20 threads on the tall grid); on an Apple M4
+  Pro, Gulf runs 1.19–1.22 times faster at 14 threads with 1–2.7 MiB lower peak
+  memory, and the tall grid runs 1.38–1.44 times faster at 8 threads and
+  1.64–1.78 at 14. One-thread runs still write directly without starting
+  workers, modal tables stay bounded, and results and diagnostics are
+  bit-for-bit unchanged.
+
 ## 0.6.4 — 2026-11-20
 
 - **Faster one-thread BELLHOP on x86-64.** Release builds now compile the

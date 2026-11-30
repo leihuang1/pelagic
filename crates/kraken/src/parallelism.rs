@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -22,7 +22,7 @@ pub(crate) const MAX_WORKERS: usize = 1024;
 /// A map whose items total no more work than this stays on the calling thread,
 /// where starting threads would cost more than they save. The unit is one mesh
 /// row per lane or one modal term, so this is a scale, not a duration.
-const INLINE_WORK: usize = 1 << 15;
+pub(crate) const INLINE_WORK: usize = 1 << 15;
 
 /// A solve window's threads: its whole budget, and those no worker holds now.
 struct Pool {
@@ -159,6 +159,26 @@ pub(crate) fn map<T: Send>(
     work: impl Fn(usize) -> T + Sync,
 ) -> Vec<T> {
     map_init(count, estimated_work, || (), |(), index| work(index))
+}
+
+/// Like `map`, giving each item to its worker without requiring `Sync`.
+/// Evaluates every item, then returns the first error in item order.
+pub(crate) fn try_for_each<T: Send, E: Send>(
+    items: impl IntoIterator<Item = T>,
+    estimated_work: usize,
+    work: impl Fn(T) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    let items: Vec<_> = items
+        .into_iter()
+        .map(|item| Mutex::new(Some(item)))
+        .collect();
+    map(items.len(), estimated_work, |index| {
+        // Each item is taken once; no lock is held while its work runs.
+        let item = items[index].lock().unwrap().take().unwrap();
+        work(item)
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Like `map`, with scratch owned by each worker and reused between its items.
@@ -681,6 +701,45 @@ mod tests {
                 assert_eq!(results.into_iter().collect::<Result<Vec<_>, _>>(), Err(2));
             }
         });
+    }
+
+    #[test]
+    fn owned_groups_report_the_first_row_error_not_the_first_to_finish() {
+        for thread_count in [1, 4] {
+            for estimated_work in [INLINE_WORK, INLINE_WORK + 1] {
+                let completed = AtomicUsize::new(0);
+                let later_failed = std::sync::atomic::AtomicBool::new(false);
+                // Cell is Send but not Sync; the last group has only two rows.
+                let mut rows: Vec<_> = (0..11).map(Cell::new).collect();
+                let result = with_threads(NonZeroUsize::new(thread_count).unwrap(), || {
+                    try_for_each(rows.chunks_mut(3), estimated_work, |group| {
+                        group.iter().try_for_each(|row| {
+                            let index = row.get();
+                            if index == 4 && thread_count > 1 && estimated_work > INLINE_WORK {
+                                wait_until("the later error", || {
+                                    later_failed.load(Ordering::SeqCst)
+                                });
+                            }
+                            completed.fetch_add(1, Ordering::SeqCst);
+                            if index == 8 {
+                                later_failed.store(true, Ordering::SeqCst);
+                            }
+                            if [4, 5, 8].contains(&index) {
+                                Err(index)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    })
+                });
+                assert_eq!(result, Err(4));
+                assert_eq!(
+                    completed.load(Ordering::SeqCst),
+                    10,
+                    "row 5 must be skipped"
+                );
+            }
+        }
     }
 
     #[test]

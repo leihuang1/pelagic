@@ -286,10 +286,10 @@ retain their original grouping; padding is never returned as pressure.
 The range capacity is `max(1, min(table_values, PHASE_TABLE_VALUES) /
 max(largest_mode_count, 1))`. A lane group spends 16 slots including padding; a
 scalar group spends its live length. Thus padding across several profiles cannot
-overrun the amplitude table. `TABLE_VALUES` is 65,536 modal values; completed
-receiver rows retain their separate budget in `fill_rows`. As before, an
-artificially smaller-than-one-mode-vector test budget still admits one scalar
-range. These are per-table bounds, not a total-process memory ceiling.
+overrun the amplitude table. `TABLE_VALUES` is 65,536 modal values. Receiver
+rows write directly into the result, so `fill_rows` needs no pressure-row budget.
+As before, an artificially smaller-than-one-mode-vector test budget still admits
+one scalar range. These are per-table bounds, not a total-process memory ceiling.
 
 Adiabatic FIELD uses eight f64 range lanes in the same `RangePhaseLanes` and
 `RangeValues` layouts. Its groups split at profile ranges, not coupled midpoints;
@@ -305,10 +305,19 @@ Each lane preserves `double(single(base + w * slope))`, the f64 complex product,
 mode order and final f32/f64 conversion. Coherent sums start at +0.0; incoherent
 norm-squared sums start at -0.0, including an empty mode set. Eight lanes keep the
 AVX2 modal-loop accumulators in registers; sixteen spill. Full eight-range groups
-also have a measured margin on M4, unlike shorter groups. With one worker the row
-iterator yields stack-buffered pressures directly into the result, without a
-heap-allocated pressure row; the existing profile-sampling vectors remain.
-Parallel rows retain their bounded ordered collection. See the
+also have a measured margin on M4, unlike shorter groups. The adiabatic row
+iterator yields stack-buffered pressures directly into the result; coupled rows
+write each lane group's pressures into their result slice. The existing
+profile-sampling vectors remain. With multiple threads, one ordered map per range
+block takes disjoint mutable row groups through uncontended per-item mutexes.
+Each item owns `max(1, INLINE_WORK / max(row_work, 1))` contiguous rows, where
+`row_work = len * max(mode_count, 1) * 3`. Short rows thus share bookkeeping and
+adjacent writes; rows at least as costly as `INLINE_WORK` remain separate items.
+The last group may be shorter. The one-thread path needs neither locks nor a
+collection. Each row checks cancellation before computing, even inside a group;
+the group's first error and then the map's first error preserve depth order. Other
+workers may finish writing after an error, but `adiabatic` and `coupled` propagate
+it immediately to `synthesize`, which drops its entire pressure buffer. See the
 [range-dependent FIELD record](../history/kraken-rd-field-lanes.md#adiabatic-lanes-on-14fd4b1)
 for the new measurements and the earlier, unretained 16-lane prototype.
 No numerical selector or adapter-specific path was added.
