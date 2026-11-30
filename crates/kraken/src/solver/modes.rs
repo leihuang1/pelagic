@@ -23,9 +23,9 @@ const ROOT_STEPS: usize = 64;
 const ROOT_LANES: usize = 8;
 // Modes whose inverse iterations share a pass over the mesh, for the same reason.
 const SHAPE_LANES: usize = 4;
-// Per lane: diagonal, four factor rows, iterate and pivot flag. Each scratch
-// also gathers one scalar shape; the off-diagonal is shared by the whole mesh.
-const SHAPE_ROW_BYTES: usize = 6 * size_of::<f64>() + size_of::<bool>();
+// Per lane: two factor rows and the iterate. Each scratch also has a pivot
+// bitmask and scalar gather; the off-diagonal is shared by the whole mesh.
+const SHAPE_ROW_BYTES: usize = 3 * size_of::<f64>();
 // All workers' lane scratch together; beyond it, a worker holds one mode at a time.
 const SHAPE_LANE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -35,43 +35,29 @@ struct ShapeOffDiagonal {
 }
 
 struct ShapeScratch<const K: usize> {
-    d: [Vec<f64>; K],
-    a: Vec<[f64; K]>,
-    b: Vec<[f64; K]>,
-    c: Vec<[f64; K]>,
-    multipliers: Vec<[f64; K]>,
-    swapped: Vec<[bool; K]>,
+    ab: Vec<[[f64; K]; 2]>,
+    swapped: Vec<u8>,
     phi: Vec<[f64; K]>,
     gathered: Vec<f64>,
 }
 
 impl<const K: usize> ShapeScratch<K> {
     fn new(n: usize) -> Self {
+        debug_assert!(K <= 8);
         #[cfg(test)]
         tests::probe_shape_allocation(K, n);
-        let mut scratch = Self {
-            d: std::array::from_fn(|_| Vec::new()),
-            a: Vec::new(),
-            b: Vec::new(),
-            c: Vec::new(),
-            multipliers: Vec::new(),
-            swapped: Vec::new(),
-            phi: Vec::new(),
-            gathered: Vec::new(),
-        };
-        scratch.resize(n);
-        scratch
+        Self {
+            ab: vec![[[0.0; K]; 2]; n],
+            swapped: vec![0; n],
+            phi: vec![[0.0; K]; n],
+            gathered: vec![0.0; n],
+        }
     }
 
+    #[cfg(test)]
     fn resize(&mut self, n: usize) {
-        for d in &mut self.d {
-            d.resize(n, 0.0);
-        }
-        self.a.resize(n, [0.0; K]);
-        self.b.resize(n, [0.0; K]);
-        self.c.resize(n, [0.0; K]);
-        self.multipliers.resize(n, [0.0; K]);
-        self.swapped.resize(n, [false; K]);
+        self.ab.resize(n, [[0.0; K]; 2]);
+        self.swapped.resize(n, 0);
         self.phi.resize(n, [0.0; K]);
         self.gathered.resize(n, 0.0);
     }
@@ -1173,9 +1159,10 @@ impl<'a> Mesh<'a> {
         // charge it both scratches (including their gathers); the shared e once.
         // Workers are counted as they start, since a map can gain workers later.
         let lane_workers = lane_bytes.saturating_sub((n + 1).saturating_mul(size_of::<f64>()))
-            / rows
-                .saturating_mul((SHAPE_LANES + 1) * SHAPE_ROW_BYTES + 2 * size_of::<f64>())
-                .max(1);
+            / n.saturating_mul(
+                (SHAPE_LANES + 1) * SHAPE_ROW_BYTES + 2 * (size_of::<u8>() + size_of::<f64>()),
+            )
+            .max(1);
         if roots.len() < SHAPE_LANES
             || lane_workers == 0
             || crate::solver::elastic::has_layers(self.case)
@@ -1227,10 +1214,8 @@ impl<'a> Mesh<'a> {
         scratch: &mut ShapeScratch<SHAPE_LANES>,
     ) -> Result<Vec<(NormalMode, Complex64)>, DiagnosticReport> {
         crate::cancellation::check()?;
-        for (&x, d) in roots.iter().zip(&mut scratch.d) {
-            self.mode_diagonal(x, d);
-        }
         let shapes = inverse_iteration_lanes(
+            &self.shape_diagonals(std::array::from_fn(|k| roots[k])),
             [&off_diagonal.values; SHAPE_LANES],
             [off_diagonal.norm; SHAPE_LANES],
             scratch,
@@ -1264,8 +1249,12 @@ impl<'a> Mesh<'a> {
         scratch: &mut ShapeScratch<1>,
     ) -> Result<(NormalMode, Complex64), DiagnosticReport> {
         crate::cancellation::check()?;
-        self.mode_diagonal(x, &mut scratch.d[0]);
-        let [shape] = inverse_iteration_lanes([&off_diagonal.values], [off_diagonal.norm], scratch);
+        let [shape] = inverse_iteration_lanes(
+            &self.shape_diagonals([x]),
+            [&off_diagonal.values],
+            [off_diagonal.norm],
+            scratch,
+        );
         shape?;
         self.finish_mode(x, scratch.gather(0), samples)
     }
@@ -1338,28 +1327,64 @@ impl<'a> Mesh<'a> {
         ShapeOffDiagonal { values, norm }
     }
 
-    fn mode_diagonal(&self, x: f64, d: &mut [f64]) {
-        let n = d.len();
+    // The caller visits 0..n in order; interfaces belong to the layer above.
+    // Boundary impedances are evaluated once, not once per inverse-iteration pass.
+    fn shape_diagonals<const K: usize>(
+        &self,
+        x: [f64; K],
+    ) -> impl FnMut(usize) -> [f64; K] + Clone + '_ {
+        let single = self.layers.len() == 1;
         let h_rho = self.h * self.case.water_density_g_cm3;
-        let shift = self.h * self.h * x;
-        for (medium, layer) in self.layers.iter().enumerate() {
-            for i in usize::from(medium > 0)..=layer.intervals {
-                d[layer.node_start + i] = if self.layers.len() == 1 {
-                    (self.b1[i] - shift) / h_rho
-                } else {
-                    self.layer_diagonal(x, medium, i)
-                };
+        let last = self.layers.last().unwrap();
+        let top = x.map(|x| {
+            if self.case.surface_boundary == SurfaceBoundary::Vacuum && self.top_solids.is_empty() {
+                1.0
+            } else if single {
+                self.surface_diagonal(x) / h_rho
+            } else {
+                self.layer_diagonal(x, 0, 0)
             }
-        }
-        if self.case.surface_boundary == SurfaceBoundary::Vacuum && self.top_solids.is_empty() {
-            d[0] = 1.0;
-        } else if self.layers.len() == 1 {
-            d[0] = self.surface_diagonal(x) / h_rho;
-        }
-        if self.case.bottom_boundary == BottomBoundary::Vacuum && self.bottom_solids.is_empty() {
-            d[n - 1] = 1.0;
-        } else if self.layers.len() == 1 {
-            d[n - 1] = self.bottom_diagonal(x) / h_rho;
+        });
+        let bottom = x.map(|x| {
+            if self.case.bottom_boundary == BottomBoundary::Vacuum && self.bottom_solids.is_empty()
+            {
+                1.0
+            } else if single {
+                self.bottom_diagonal(x) / h_rho
+            } else {
+                self.layer_diagonal(x, self.layers.len() - 1, last.intervals)
+            }
+        });
+        let n = last.node_start + last.intervals + 1;
+        let mut layers = self.layers.iter().enumerate();
+        let (mut medium, mut layer) = layers.next().unwrap();
+        let mut shift = x.map(|x| layer.h * layer.h * x);
+        let mut hd = if single {
+            h_rho
+        } else {
+            layer.h * layer.density
+        };
+        // Keep diagonal arithmetic in the row loop, without a per-node call.
+        #[inline(always)]
+        move |node| {
+            if node == 0 {
+                return top;
+            }
+            if node == n - 1 {
+                return bottom;
+            }
+            if !single {
+                if node > layer.node_start + layer.intervals {
+                    (medium, layer) = layers.next().unwrap();
+                    shift = x.map(|x| layer.h * layer.h * x);
+                    hd = layer.h * layer.density;
+                }
+                if node == layer.node_start + layer.intervals {
+                    return x.map(|x| self.layer_diagonal(x, medium, layer.intervals));
+                }
+            }
+            let coefficient = self.b1[layer.coefficient_start + node - layer.node_start];
+            shift.map(|shift| (coefficient - shift) / hd)
         }
     }
 
@@ -1704,9 +1729,8 @@ fn brent(
     }
 }
 
-// Fresh scalar oracle, including the original zero-initialized factor storage.
+// Scalar fallback and test oracle, retaining the original three iterations and factors.
 // Specialized real tridiagonal inverse iteration, with row interchanges, from InverseIterationMod.f90.
-#[cfg(test)]
 #[allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
 fn inverse_iteration(d: &[f64], e: &[f64]) -> Result<Vec<f64>, DiagnosticReport> {
     let n = d.len();
@@ -1783,121 +1807,97 @@ fn inverse_iteration(d: &[f64], e: &[f64]) -> Result<Vec<f64>, DiagnosticReport>
     clippy::too_many_lines
 )]
 fn inverse_iteration_lanes<const K: usize>(
+    diagonals: &(impl FnMut(usize) -> [f64; K] + Clone),
     off_diagonals: [&[f64]; K],
     off_diagonal_norms: [f64; K],
     scratch: &mut ShapeScratch<K>,
 ) -> [Result<(), DiagnosticReport>; K] {
     let ShapeScratch {
-        d,
-        a,
-        b,
-        c,
-        multipliers,
-        swapped,
-        phi,
-        ..
+        ab, swapped, phi, ..
     } = scratch;
     let n = phi.len();
-    debug_assert!(
-        d.iter()
-            .zip(off_diagonals)
-            .all(|(d, e)| d.len() == n && e.len() == n + 1)
-    );
-    let eps3: [f64; K] = std::array::from_fn(|k| {
-        100.0 * f64::EPSILON * (d[k].iter().map(|v| v.abs()).sum::<f64>() + off_diagonal_norms[k])
-    });
+    debug_assert!(n >= 2 && off_diagonals.iter().all(|e| e.len() == n + 1));
+    let mut d_norm = [0.0; K];
+    let mut diagonal = diagonals.clone();
+    for i in 0..n {
+        let d = diagonal(i);
+        for k in 0..K {
+            d_norm[k] += d[k].abs();
+        }
+    }
+    let eps3: [f64; K] =
+        std::array::from_fn(|k| 100.0 * f64::EPSILON * (d_norm[k] + off_diagonal_norms[k]));
     let eps4 = eps3.map(|eps3| n as f64 * eps3);
-    let mut u: [f64; K] = std::array::from_fn(|k| d[k][0]);
+    let mut diagonal = diagonals.clone();
+    let mut u = diagonal(0);
     let mut v: [f64; K] = std::array::from_fn(|k| off_diagonals[k][1]);
     for i in 1..n {
+        let d = diagonal(i);
+        let mut mask = 0;
         for k in 0..K {
-            let (d, e) = (&d[k], off_diagonals[k]);
+            let e = off_diagonals[k];
             if e[i].abs() >= u[k].abs() {
                 let ratio = u[k] / e[i];
-                multipliers[i][k] = ratio;
-                swapped[i][k] = true;
-                a[i - 1][k] = e[i];
-                b[i - 1][k] = d[i];
-                c[i - 1][k] = e[i + 1];
-                u[k] = v[k] - ratio * d[i];
+                mask |= 1u8 << k;
+                ab[i - 1][0][k] = e[i];
+                ab[i - 1][1][k] = d[k];
+                u[k] = v[k] - ratio * d[k];
                 v[k] = -ratio * e[i + 1];
             } else {
                 let ratio = e[i] / u[k];
-                multipliers[i][k] = ratio;
-                swapped[i][k] = false;
-                a[i - 1][k] = u[k];
-                b[i - 1][k] = v[k];
-                c[i - 1][k] = 0.0;
-                u[k] = d[i] - ratio * v[k];
+                ab[i - 1][0][k] = u[k];
+                ab[i - 1][1][k] = v[k];
+                u[k] = d[k] - ratio * v[k];
                 v[k] = e[i + 1];
             }
         }
+        swapped[i] = mask;
     }
     for k in 0..K {
-        a[n - 1][k] = if u[k] == 0.0 { eps3[k] } else { u[k] };
-        c[n - 2][k] = 0.0;
-        b[n - 1][k] = 0.0;
-        c[n - 1][k] = 0.0;
+        ab[n - 1][0][k] = if u[k] == 0.0 { eps3[k] } else { u[k] };
+        ab[n - 1][1][k] = 0.0;
     }
-    // multipliers[0] and swapped[0] are never read; every other factor is now written.
-    phi.fill(eps4.map(|eps4| eps4 / (n as f64).sqrt()));
-    let mut active = [true; K];
-    let mut converged = [false; K];
-    for _ in 0..3 {
-        let mut next = [0.0; K];
-        let mut next2 = [0.0; K];
-        for i in (0..n).rev() {
-            for k in 0..K {
-                if active[k] {
-                    phi[i][k] = (phi[i][k] - b[i][k] * next[k] - c[i][k] * next2[k]) / a[i][k];
-                    next2[k] = next[k];
-                    next[k] = phi[i][k];
-                }
-            }
-        }
-        let mut norm = [0.0; K];
+    let init_phi = eps4.map(|eps4| eps4 / (n as f64).sqrt());
+    let mut next = [0.0; K];
+    let mut next2 = [0.0; K];
+    // The last two c entries are always zero, even after a pivot swap.
+    for i in (n - 2..n).rev() {
         for k in 0..K {
-            if active[k] {
-                norm[k] = phi.iter().map(|row| row[k].abs()).sum();
-                if !norm[k].is_finite() || norm[k] == 0.0 {
-                    active[k] = false;
-                } else if norm[k] >= 1.0 {
-                    converged[k] = true;
-                    active[k] = false;
-                }
-            }
+            phi[i][k] = (init_phi[k] - ab[i][1][k] * next[k] - 0.0 * next2[k]) / ab[i][0][k];
+            next2[k] = next[k];
+            next[k] = phi[i][k];
         }
-        if !active.contains(&true) {
-            break;
-        }
-        for row in phi.iter_mut() {
-            for k in 0..K {
-                if active[k] {
-                    row[k] *= eps4[k] / norm[k];
-                }
-            }
-        }
-        for i in 1..n {
-            for k in 0..K {
-                if active[k] {
-                    if swapped[i][k] {
-                        let (before, after) = phi.split_at_mut(i);
-                        std::mem::swap(&mut after[0][k], &mut before[i - 1][k]);
-                    }
-                    phi[i][k] -= multipliers[i][k] * phi[i - 1][k];
-                }
-            }
+    }
+    for i in (0..n - 2).rev() {
+        for k in 0..K {
+            let c = if swapped[i + 1] & (1u8 << k) != 0 {
+                off_diagonals[k][i + 2]
+            } else {
+                0.0
+            };
+            phi[i][k] = (init_phi[k] - ab[i][1][k] * next[k] - c * next2[k]) / ab[i][0][k];
+            next2[k] = next[k];
+            next[k] = phi[i][k];
         }
     }
     std::array::from_fn(|k| {
-        if converged[k] {
-            Ok(())
-        } else {
+        let norm: f64 = phi.iter().map(|row| row[k].abs()).sum();
+        if !norm.is_finite() || norm == 0.0 {
             Err(error(
                 "KR0303",
                 "inverse iteration failed to converge",
                 "modes",
             ))
+        } else if norm >= 1.0 {
+            Ok(())
+        } else {
+            // Only unconverged lanes need a diagonal and forward-substitution factors.
+            let d: Vec<_> = (0..n).map(diagonals.clone()).map(|row| row[k]).collect();
+            let exact = inverse_iteration(&d, off_diagonals[k])?;
+            for (row, value) in phi.iter_mut().zip(exact) {
+                row[k] = value;
+            }
+            Ok(())
         }
     })
 }
@@ -1937,19 +1937,9 @@ mod tests {
     }
 
     fn poison_scratch<const K: usize>(scratch: &mut ShapeScratch<K>) {
-        for d in &mut scratch.d {
-            d.fill(f64::NAN);
-        }
-        for rows in [
-            &mut scratch.a,
-            &mut scratch.b,
-            &mut scratch.c,
-            &mut scratch.multipliers,
-            &mut scratch.phi,
-        ] {
-            rows.fill([f64::NAN; K]);
-        }
-        scratch.swapped.fill([true; K]);
+        scratch.ab.fill([[f64::NAN; K]; 2]);
+        scratch.phi.fill([f64::NAN; K]);
+        scratch.swapped.fill(0xFF);
         scratch.gathered.fill(f64::NAN);
     }
 
@@ -1980,10 +1970,8 @@ mod tests {
     ) -> [Result<Vec<f64>, DiagnosticReport>; K] {
         let n = matrices[0].0.len();
         scratch.resize(n);
-        for (d, matrix) in scratch.d.iter_mut().zip(matrices) {
-            d.copy_from_slice(&matrix.0);
-        }
         let results = iterate_lanes(
+            &|i| std::array::from_fn(|k| matrices[k].0[i]),
             std::array::from_fn(|k| matrices[k].1.as_slice()),
             std::array::from_fn(|k| matrices[k].1[1..n].iter().map(|v| v.abs()).sum()),
             scratch,
@@ -2064,6 +2052,42 @@ mod tests {
     }
 
     #[test]
+    fn inverse_iteration_fallback_matches_scalar_with_swaps_and_converged_lanes() {
+        let diagonal = vec![1.0, 1.0 + 2e-13];
+        let off_diagonal = vec![0.0, 1.0, 1.0];
+        let eps3 = 100.0 * f64::EPSILON * (diagonal.iter().sum::<f64>() + 1.0);
+        let initial = 2.0 * eps3 / 2.0_f64.sqrt();
+        // The first elimination swaps rows; its unscaled first back solve is too small.
+        let last = initial / (1.0 - diagonal[1]);
+        let first = initial - diagonal[1] * last;
+        let norm = first.abs() + last.abs();
+        assert!(norm > 0.0 && norm < 1.0, "first-pass norm: {norm}");
+        let expected = inverse_iteration(&diagonal, &off_diagonal).unwrap();
+        assert!(expected.iter().map(|v| v.abs()).sum::<f64>() >= 1.0);
+        let matrices = [
+            (diagonal, off_diagonal),
+            (vec![1.0, 1.0 + 1e-14], vec![0.0, 1.0, 1.0]),
+            (vec![4.440_892_098_500_725e-14, 1.0], vec![0.0; 3]),
+            (vec![2e-14, 1.0], vec![0.0; 3]),
+        ];
+        let mut scalar = ShapeScratch::<1>::new(2);
+        let mut lanes = ShapeScratch::<SHAPE_LANES>::new(2);
+        for start in 0..SHAPE_LANES {
+            let rotated = std::array::from_fn(|k| matrices[(start + k) % SHAPE_LANES].clone());
+            poison_scratch(&mut lanes);
+            for (actual, matrix) in reused_iterations(&rotated, &mut lanes)
+                .into_iter()
+                .zip(&rotated)
+            {
+                assert_inverse_result(actual, inverse_iteration(&matrix.0, &matrix.1));
+                poison_scratch(&mut scalar);
+                let [actual] = reused_iterations(std::array::from_ref(matrix), &mut scalar);
+                assert_inverse_result(actual, inverse_iteration(&matrix.0, &matrix.1));
+            }
+        }
+    }
+
+    #[test]
     fn inverse_iteration_lanes_keep_independent_stops_and_failures() {
         let matrices = [
             (vec![2e-14, 1.0], vec![0.0; 3]),
@@ -2098,10 +2122,7 @@ mod tests {
             let rotated: [_; SHAPE_LANES] =
                 std::array::from_fn(|k| matrices[(start + k) % SHAPE_LANES].clone());
             // Poison even the unwritten end rows; none may leak into a later batch.
-            scratch.b.fill([f64::NAN; SHAPE_LANES]);
-            scratch.c.fill([f64::NAN; SHAPE_LANES]);
-            scratch.multipliers.fill([f64::NAN; SHAPE_LANES]);
-            scratch.swapped.fill([true; SHAPE_LANES]);
+            poison_scratch(&mut scratch);
             for ((actual, fresh), (d, e)) in reused_iterations(&rotated, &mut scratch)
                 .into_iter()
                 .zip(inverse_iteration_lanes(&rotated))
@@ -2130,7 +2151,8 @@ mod tests {
             ],
             [
                 (vec![0.0, 2.0, 2.0, 2.0], vec![0.0, 1.0, 1.0, 1.0, 1.0]),
-                (vec![2.0, 0.0, 2.0, 2.0], vec![0.0, 1.0, 1.0, 1.0, 1.0]),
+                // No swaps and a zero final pivot: stale c values must not survive.
+                (vec![2.0, 2.0, 2.0, 0.75], vec![0.0, 1.0, 1.0, 1.0, 1.0]),
                 (vec![1.0, 2.0, 2.0, 1.0], vec![0.0, 1.0, 1.0, 1.0, 1.0]),
                 // eps3 underflows to zero, so the first back solve has zero norm.
                 (vec![f64::from_bits(1); 4], vec![0.0; 5]),
@@ -2140,12 +2162,7 @@ mod tests {
                 let rotated: [_; SHAPE_LANES] =
                     std::array::from_fn(|k| matrices[(start + k) % SHAPE_LANES].clone());
                 scratch.resize(rotated[0].0.len());
-                scratch.a.fill([f64::NAN; SHAPE_LANES]);
-                scratch.b.fill([f64::NAN; SHAPE_LANES]);
-                scratch.c.fill([f64::NAN; SHAPE_LANES]);
-                scratch.multipliers.fill([f64::NAN; SHAPE_LANES]);
-                scratch.swapped.fill([true; SHAPE_LANES]);
-                scratch.phi.fill([f64::NAN; SHAPE_LANES]);
+                poison_scratch(&mut scratch);
                 for ((actual, fresh), (d, e)) in reused_iterations(&rotated, &mut scratch)
                     .into_iter()
                     .zip(inverse_iteration_lanes(&rotated))
@@ -2231,7 +2248,12 @@ mod tests {
                 ] {
                     let (expected_d, expected_e) = mesh.mode_matrix(x);
                     diagonal.fill(f64::NAN);
-                    mesh.mode_diagonal(x, &mut diagonal);
+                    for (value, [d]) in diagonal
+                        .iter_mut()
+                        .zip((0..expected_d.len()).map(mesh.shape_diagonals([x])))
+                    {
+                        *value = d;
+                    }
                     let label = format!("{} multiplier={multiplier} x={x}", path.display());
                     assert_eq!(bits(&diagonal), bits(&expected_d), "diagonal: {label}");
                     assert_eq!(
@@ -2259,6 +2281,60 @@ mod tests {
     }
 
     #[test]
+    fn on_the_fly_diagonal_lanes_match_matrix_at_layer_and_boundary_nodes() {
+        for name in [
+            "FluidBoundaryVV",
+            "FluidBoundaryAA",
+            "LayeredBoundaryVV",
+            "LayeredBoundaryAA",
+            "LayeredFluidFractional",
+            "LayeredFluidThree",
+            "ElasticHalfTopN",
+            "ElasticHalfBottomN",
+            "ElasticHalfBothN",
+            "FiniteElasticTopN",
+            "FiniteElasticBottomN",
+            "FiniteElasticBothN",
+            "FiniteElasticVacuum",
+            "FiniteElasticRigid",
+        ] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let case = load_case(root.with_extension("env"), root.with_extension("flp")).unwrap();
+            for multiplier in [1, 2] {
+                let mesh = fixture_mesh(&case, multiplier).unwrap();
+                let x = [
+                    0.0,
+                    -0.0,
+                    mesh.bottom_k2.next_up(),
+                    (mesh.omega / mesh.min_speed).powi(2),
+                ];
+                let n = mesh.shape_off_diagonal().values.len() - 1;
+                let actual: Vec<_> = (0..n).map(mesh.shape_diagonals(x)).collect();
+                for (k, x) in x.into_iter().enumerate() {
+                    let expected = mesh.mode_matrix(x).0;
+                    let scalar: Vec<_> = (0..n)
+                        .map(mesh.shape_diagonals([x]))
+                        .map(|[d]| d.to_bits())
+                        .collect();
+                    let bits: Vec<_> = expected.iter().map(|d| d.to_bits()).collect();
+                    assert_eq!(scalar, bits, "{name}, mesh {multiplier}, scalar {x}");
+                    assert_eq!(actual.len(), expected.len(), "{name}");
+                    assert_eq!(
+                        actual
+                            .iter()
+                            .map(|row| row[k].to_bits())
+                            .collect::<Vec<_>>(),
+                        bits,
+                        "{name}, mesh {multiplier}, lane {k}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn lane_admission_keeps_both_scratch_widths_and_shared_off_diagonal_in_budget() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/Pekeris");
         let mut input = load_case(root.with_extension("env"), root.with_extension("flp"))
@@ -2268,10 +2344,10 @@ mod tests {
         let case = Case::from_definition(input).unwrap();
         let mesh = fixture_mesh(&case, 1).unwrap();
         assert_eq!(mesh.b1.len(), 59);
-        // One worker charges 59 × 261 bytes, plus 60 × 8 for the shared e; omitting
-        // even shared e admits the smaller allowance.
+        // One worker charges 59 × (105 + 33) bytes, plus 60 × 8 for shared e;
+        // omitting even shared e admits the smaller allowance.
         for threads in [1, 4] {
-            for (lane_bytes, width) in [(15_879, 4), (15_878, 1)] {
+            for (lane_bytes, width) in [(8_622, 4), (8_621, 1)] {
                 PROBE_SHAPE_ALLOCATION.with(|probe| {
                     probe.set(true);
                     let allocation = std::panic::catch_unwind(|| {
@@ -2314,8 +2390,9 @@ mod tests {
             .collect();
         let expected = mesh.modes_within(&roots, 0).unwrap();
         let shared = mesh.shape_off_diagonal().values.len() * size_of::<f64>();
-        let worker =
-            mesh.b1.len() * ((SHAPE_LANES + 1) * super::SHAPE_ROW_BYTES + 2 * size_of::<f64>());
+        let worker = (shared / size_of::<f64>() - 1)
+            * ((SHAPE_LANES + 1) * super::SHAPE_ROW_BYTES
+                + 2 * (size_of::<u8>() + size_of::<f64>()));
         assert_eq!(shared / size_of::<f64>() - 1, 4003);
         COUNTED_ROWS.store(shared / size_of::<f64>() - 1, Ordering::Relaxed);
         // Every worker of the nine-batch map starts; only the first ones take lanes.
@@ -2430,7 +2507,7 @@ mod tests {
             scratch.resize(n);
             scalar.resize(n);
             let pointers = (
-                scratch.a.as_ptr(),
+                scratch.ab.as_ptr(),
                 scratch.phi.as_ptr(),
                 scratch.gathered.as_ptr(),
             );
@@ -2456,7 +2533,7 @@ mod tests {
                 assert_eq!(
                     pointers,
                     (
-                        scratch.a.as_ptr(),
+                        scratch.ab.as_ptr(),
                         scratch.phi.as_ptr(),
                         scratch.gathered.as_ptr()
                     )

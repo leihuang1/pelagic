@@ -7,6 +7,23 @@ in the [interface contract](docs/development/interface-contract.md).
 
 ## Unreleased
 
+- **Leaner KRAKEN mode-shape scratch.** Shape workers now compute diagonals on
+  the fly in depth order for both single- and multi-layer fluid, reconstruct the
+  second superdiagonal from pivot bits, and allocate retry storage only when
+  inverse iteration needs more than its first pass. Four-mode scratch drops from
+  204 bytes per mesh row in eleven allocations to 105 bytes in four; scalar
+  scratch drops from 57 bytes to 33. Solver-only timings (indicative, default
+  build, assuming first-pass convergence): on an Intel Core i5-14600KF under
+  native Windows 11, `munk-lossless` runs 1.15–1.56 times faster (1–20 threads),
+  `sduct-trapped` 1.13–1.52, `surface-duct` 1.07–1.34, `kr-munk-big` 1.04–1.25,
+  and the Gulf adiabatic and coupled examples 1.08–1.19 and 1.10–1.14; under
+  WSL2 on the same machine, `kr-munk-big` runs 1.29 times faster at 20 threads
+  (1.06 at 1), `munk-lossless` 1.17–1.22, `sduct-trapped` 1.15–1.22,
+  `surface-duct` 1.05–1.11, and Gulf 1.02–1.13; on an Apple M4 Pro, Gulf runs
+  1.07–1.16 times faster, `sduct-trapped` 1.05–1.09, `munk-lossless` 1.02–1.08,
+  and `surface-duct` 1.04–1.06, while 14-thread peak process RSS falls by
+  18.5 MiB on `kr-munk-big` and 10.9 MiB on `surface-duct`. The 64 MiB lane
+  allowance, results and diagnostics are bit-for-bit unchanged.
 - **Faster multi-threaded range-dependent KRAKEN FIELD.** Each range block now
   evaluates all receiver depths in one ordered parallel map and writes pressures
   directly into the result, instead of splitting depths into batches of
