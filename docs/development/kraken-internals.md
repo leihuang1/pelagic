@@ -203,16 +203,28 @@ mode-count and thread-invariance checks, and indicative timings.
 ### Mode-shape scratch
 
 Real KRAKEN shares each mesh's off-diagonal coefficients and their ordered absolute
-sum across its roots. Each shape worker owns reusable diagonals, inverse-iteration
-factors, pivot flags, iterates and one scalar gather buffer for normalization and
-sampling. Four fluid roots share a row-major pass; scalar shapes use the same kernel
-at width one. Every batch writes all factors it reads, including zero second
-superdiagonals on non-swapped rows and zero end rows. Lane stopping, failure,
-normalization and modal summation order are unchanged.
+sum across its roots. Each shape worker owns four zero-initialized vectors: paired
+inverse-iteration factor rows (`a`, `b`), one byte of pivot bits per row, iterates,
+and one scalar gather buffer for normalization and sampling. Four fluid roots share
+a row-major pass; scalar shapes use the same kernel at width one. Diagonals are
+computed in depth order across all fluid layers, without per-row layer searches,
+first for their absolute sum and again for elimination. Boundary and interface
+arithmetic keeps its original operation order.
+
+The second superdiagonal is reconstructed from the pivot bits, with its last two
+entries kept zero. Every batch overwrites all scratch it reads. A lane needing more
+than the first back solve falls back to the original three-iteration scalar routine,
+allocating that lane's diagonal and factors only then. Lane stopping, failure,
+normalization and modal summation order are unchanged. Normal scratch uses
+`24 × lanes + 9` bytes per mesh row: 105 bytes for four lanes (formerly 204), or
+33 bytes for one lane (formerly 57), in four allocations rather than eleven for
+four lanes.
 
 Scratch lives only for that mesh's ordered shape map, not in thread-local storage.
 The 64 MiB lane allowance covers all workers' lane scratch, each with both gather
-buffers and a scalar remainder alongside it, plus the shared off-diagonal once.
+buffers and a scalar remainder alongside it (138 bytes per mesh row per lane
+worker), plus the shared off-diagonal once (`8 × (rows + 1)` bytes). Rare scalar
+inverse-iteration fallback allocations are additional to this scratch allowance.
 Workers claim it as they start, because a map in a solve window can gain workers
 later. Workers that would not fit, and tiny or elastic groups, reuse width-one
 scratch instead.
