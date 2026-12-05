@@ -36,6 +36,11 @@ pub fn threads() -> usize {
     THREADS.with(Cell::get)
 }
 
+/// Effective worker ceiling for this scope, matching [`for_each_ordered_with`].
+pub(crate) fn effective_workers() -> usize {
+    threads().min(MAX_WORKERS)
+}
+
 /// Evaluate `work(0..count)` on up to [`threads`] threads and pass each result,
 /// with its index, to `apply` on the calling thread in item order. The first
 /// error from `apply` stops the sequence and is returned.
@@ -46,6 +51,7 @@ pub fn threads() -> usize {
 /// items waiting to be applied hold `budget` or more by `cost`, so they exceed
 /// it by at most one item per thread. Workers inherit the caller's
 /// cancellation token, and a worker's panic resumes on the calling thread.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn for_each_ordered<T: Send, E>(
     count: usize,
     window: usize,
@@ -54,10 +60,39 @@ pub(crate) fn for_each_ordered<T: Send, E>(
     work: impl Fn(usize) -> T + Sync,
     mut apply: impl FnMut(usize, T) -> Result<(), E>,
 ) -> Result<(), E> {
+    for_each_ordered_with(
+        count,
+        window,
+        budget,
+        cost,
+        || (),
+        |(), _: Option<()>, index| work(index),
+        |index, value| apply(index, value).map(|()| None),
+    )
+}
+
+/// Like [`for_each_ordered`], but gives each participating thread private
+/// reusable scratch `S` (no lock needed) and recycles `R` buffers returned by
+/// `apply` through the pipeline's existing queue lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_ordered_with<T: Send, S, R: Send, E>(
+    count: usize,
+    window: usize,
+    budget: usize,
+    cost: impl Fn(&T) -> usize + Sync,
+    init_scratch: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, Option<R>, usize) -> T + Sync,
+    mut apply: impl FnMut(usize, T) -> Result<Option<R>, E>,
+) -> Result<(), E> {
     let workers = threads().min(count).min(MAX_WORKERS);
     if workers <= 1 {
+        let mut scratch = init_scratch();
+        let mut recycled = None;
         for index in 0..count {
-            apply(index, with_threads(NonZeroUsize::MIN, || work(index)))?;
+            let value = with_threads(NonZeroUsize::MIN, || {
+                work(&mut scratch, recycled.take(), index)
+            });
+            recycled = apply(index, value)?;
         }
         return Ok(());
     }
@@ -66,15 +101,20 @@ pub(crate) fn for_each_ordered<T: Send, E>(
         window: window.max(1),
         budget,
         cost,
+        init_scratch,
         work,
         queue: Mutex::new(Queue {
             next_claim: 0,
             next_apply: 0,
             held: 0,
             evaluated: VecDeque::new(),
+            recycled: Vec::new(),
             stopped: false,
+            main_waiting: false,
+            workers_waiting: 0,
         }),
-        changed: Condvar::new(),
+        main_ready: Condvar::new(),
+        workers_ready: Condvar::new(),
     };
     let token = crate::cancellation::current();
     std::thread::scope(|scope| {
@@ -108,25 +148,28 @@ pub(crate) fn for_each_ordered<T: Send, E>(
     })
 }
 
-/// The state [`for_each_ordered`] shares between its threads.
-struct Pipeline<T, C, W> {
+/// The state [`for_each_ordered_with`] shares between its threads.
+struct Pipeline<T, R, C, I, W> {
     count: usize,
     window: usize,
     budget: usize,
     cost: C,
+    init_scratch: I,
     work: W,
-    queue: Mutex<Queue<T>>,
-    /// Signalled whenever an item is evaluated or applied, or the run stops.
-    changed: Condvar,
+    queue: Mutex<Queue<T, R>>,
+    /// Signalled only when `evaluated[0]` becomes ready while the caller waits, or on stop.
+    main_ready: Condvar,
+    /// Signalled only when slots/budget open while workers wait, or on stop.
+    workers_ready: Condvar,
 }
 
 /// Stops a [`Pipeline`] when dropped: `always`, or only while unwinding.
-struct Stop<'a, T, C, W> {
-    pipeline: &'a Pipeline<T, C, W>,
+struct Stop<'a, T, R, C, I, W> {
+    pipeline: &'a Pipeline<T, R, C, I, W>,
     always: bool,
 }
 
-impl<T, C, W> Drop for Stop<'_, T, C, W> {
+impl<T, R, C, I, W> Drop for Stop<'_, T, R, C, I, W> {
     fn drop(&mut self) {
         if self.always || std::thread::panicking() {
             let mut queue = self
@@ -136,83 +179,131 @@ impl<T, C, W> Drop for Stop<'_, T, C, W> {
                 .unwrap_or_else(PoisonError::into_inner);
             queue.stopped = true;
             drop(queue);
-            self.pipeline.changed.notify_all();
+            self.pipeline.main_ready.notify_all();
+            self.pipeline.workers_ready.notify_all();
         }
     }
 }
 
 /// Items from the next to apply to the last claimed.
-struct Queue<T> {
+struct Queue<T, R> {
     next_claim: usize,
     next_apply: usize,
     /// Total cost of the evaluated items not yet applied.
-    held: usize,
+    held: u128,
     /// Item `next_apply + i` at `i`, once evaluated, with its cost.
     evaluated: VecDeque<Option<(T, usize)>>,
+    /// Buffers returned by `apply` for reuse by workers under the same lock.
+    recycled: Vec<R>,
     stopped: bool,
+    main_waiting: bool,
+    workers_waiting: usize,
 }
 
-impl<T, C: Fn(&T) -> usize, W: Fn(usize) -> T> Pipeline<T, C, W> {
-    fn lock(&self) -> MutexGuard<'_, Queue<T>> {
+enum WakeWorkers {
+    None,
+    One,
+    All,
+}
+
+impl<T, R, S, C: Fn(&T) -> usize, I: Fn() -> S, W: Fn(&mut S, Option<R>, usize) -> T>
+    Pipeline<T, R, C, I, W>
+{
+    fn lock(&self) -> MutexGuard<'_, Queue<T, R>> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait<'a>(&self, queue: MutexGuard<'a, Queue<T>>) -> MutexGuard<'a, Queue<T>> {
-        self.changed
+    fn wait_main<'a>(&self, queue: MutexGuard<'a, Queue<T, R>>) -> MutexGuard<'a, Queue<T, R>> {
+        self.main_ready
             .wait(queue)
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The next item to evaluate, if the window and budget allow one.
-    fn claim(&self, queue: &mut Queue<T>) -> Option<usize> {
+    fn wait_worker<'a>(&self, queue: MutexGuard<'a, Queue<T, R>>) -> MutexGuard<'a, Queue<T, R>> {
+        self.workers_ready
+            .wait(queue)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn can_claim(&self, queue: &Queue<T, R>) -> bool {
         let ahead = queue.next_claim - queue.next_apply;
-        let open = !queue.stopped
+        !queue.stopped
             && queue.next_claim < self.count
             && ahead < self.window
-            && (ahead == 0 || queue.held < self.budget);
-        open.then(|| {
+            && (ahead == 0 || queue.held < self.budget as u128)
+    }
+
+    /// The next item to evaluate, with a recycled buffer if one is available.
+    fn claim(&self, queue: &mut Queue<T, R>) -> Option<(usize, Option<R>)> {
+        self.can_claim(queue).then(|| {
             queue.evaluated.push_back(None);
+            let index = queue.next_claim;
             queue.next_claim += 1;
-            queue.next_claim - 1
+            (index, queue.recycled.pop())
         })
     }
 
-    fn evaluate(&self, index: usize) {
-        let value = (self.work)(index);
-        let cost = (self.cost)(&value);
-        let mut queue = self.lock();
-        let slot = index - queue.next_apply;
-        queue.evaluated[slot] = Some((value, cost));
-        queue.held += cost;
-        drop(queue);
-        self.changed.notify_all();
-    }
-
-    /// A worker: evaluate items until none is left or the run stops.
+    /// A worker: evaluate items until none is left or the run stops, combining
+    /// result submission and next-item claim into one lock acquisition.
     fn serve(&self) {
         // Wakes the calling thread if this worker unwinds.
         let _stop = Stop {
             pipeline: self,
             always: false,
         };
+        let mut scratch = (self.init_scratch)();
         let mut queue = self.lock();
-        while !queue.stopped && queue.next_claim < self.count {
-            match self.claim(&mut queue) {
-                Some(index) => {
+        let mut completed: Option<(usize, T, usize)> = None;
+        loop {
+            let mut wake_main = false;
+            if let Some((index, value, cost)) = completed.take() {
+                if queue.stopped {
                     drop(queue);
-                    self.evaluate(index);
-                    queue = self.lock();
+                    drop(value);
+                    return;
                 }
-                None => queue = self.wait(queue),
+                let slot = index - queue.next_apply;
+                queue.evaluated[slot] = Some((value, cost));
+                queue.held += cost as u128;
+                wake_main = slot == 0 && queue.main_waiting;
+            }
+            if queue.stopped || queue.next_claim >= self.count {
+                drop(queue);
+                if wake_main {
+                    self.main_ready.notify_one();
+                }
+                return;
+            }
+            if let Some((index, recycled)) = self.claim(&mut queue) {
+                drop(queue);
+                if wake_main {
+                    self.main_ready.notify_one();
+                }
+                let value = (self.work)(&mut scratch, recycled, index);
+                let cost = (self.cost)(&value);
+                completed = Some((index, value, cost));
+                queue = self.lock();
+            } else {
+                if wake_main {
+                    self.main_ready.notify_one();
+                }
+                queue.workers_waiting += 1;
+                queue = self.wait_worker(queue);
+                queue.workers_waiting -= 1;
             }
         }
     }
 
     /// The calling thread: apply items in order, evaluating one whenever none
     /// is ready to apply.
-    fn drive<E>(&self, apply: &mut impl FnMut(usize, T) -> Result<(), E>) -> Result<(), E> {
+    fn drive<E>(&self, apply: &mut impl FnMut(usize, T) -> Result<Option<R>, E>) -> Result<(), E> {
+        let mut scratch = (self.init_scratch)();
         let mut queue = self.lock();
+        let mut returned_recycled: Option<R> = None;
         loop {
+            if let Some(buffer) = returned_recycled.take() {
+                queue.recycled.push(buffer);
+            }
             if queue.evaluated.front().is_some_and(Option::is_some) {
                 let (value, cost) = queue
                     .evaluated
@@ -221,20 +312,45 @@ impl<T, C: Fn(&T) -> usize, W: Fn(usize) -> T> Pipeline<T, C, W> {
                     .expect("the next item is evaluated");
                 let index = queue.next_apply;
                 queue.next_apply += 1;
-                queue.held -= cost;
+                let was_over_budget = queue.held >= self.budget as u128;
+                queue.held -= cost as u128;
+                let wake_workers = if queue.workers_waiting > 0 && self.can_claim(&queue) {
+                    if was_over_budget && queue.held < self.budget as u128 {
+                        WakeWorkers::All
+                    } else {
+                        WakeWorkers::One
+                    }
+                } else {
+                    WakeWorkers::None
+                };
                 drop(queue);
-                self.changed.notify_all();
-                apply(index, value)?;
+                match wake_workers {
+                    WakeWorkers::None => {}
+                    WakeWorkers::One => self.workers_ready.notify_one(),
+                    WakeWorkers::All => self.workers_ready.notify_all(),
+                }
+                returned_recycled = apply(index, value)?;
                 queue = self.lock();
             } else if queue.next_apply >= self.count || queue.stopped {
                 // Stopped with items left only when a worker panicked.
                 return Ok(());
-            } else if let Some(index) = self.claim(&mut queue) {
+            } else if let Some((index, recycled)) = self.claim(&mut queue) {
                 drop(queue);
-                self.evaluate(index);
+                let value = (self.work)(&mut scratch, recycled, index);
+                let cost = (self.cost)(&value);
                 queue = self.lock();
+                if queue.stopped {
+                    drop(queue);
+                    drop(value);
+                    return Ok(());
+                }
+                let slot = index - queue.next_apply;
+                queue.evaluated[slot] = Some((value, cost));
+                queue.held += cost as u128;
             } else {
-                queue = self.wait(queue);
+                queue.main_waiting = true;
+                queue = self.wait_main(queue);
+                queue.main_waiting = false;
             }
         }
     }
@@ -445,5 +561,57 @@ mod tests {
         .unwrap();
         assert_eq!(seen.len(), 64);
         assert!(seen.into_iter().all(|cancelled| cancelled));
+    }
+
+    #[test]
+    fn early_error_with_huge_window_and_zero_budget_does_not_overallocate() {
+        let result = with_threads(NonZeroUsize::new(2).unwrap(), || {
+            for_each_ordered(
+                usize::MAX,
+                usize::MAX,
+                0,
+                |_| 1,
+                |i| i,
+                |index, _| Err::<(), usize>(index),
+            )
+        });
+        assert_eq!(result, Err(0));
+    }
+
+    #[test]
+    fn large_item_costs_do_not_overflow_held() {
+        // Hold item 0 until items 1 and 2 have both completed and submitted
+        // their costs into `queue.evaluated`, forcing `queue.held` to exceed
+        // `usize::MAX` (`((usize::MAX / 2) + 1) * 2 == usize::MAX + 1`).
+        let applied = within_a_minute(|| {
+            let done_non_zero = AtomicUsize::new(0);
+            let mut applied = Vec::new();
+            with_threads(NonZeroUsize::new(3).unwrap(), || {
+                for_each_ordered(
+                    3,
+                    3,
+                    usize::MAX,
+                    |_| (usize::MAX / 2) + 1,
+                    |i| {
+                        if i == 0 {
+                            while done_non_zero.load(Ordering::SeqCst) < 2 {
+                                std::thread::yield_now();
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        } else {
+                            done_non_zero.fetch_add(1, Ordering::SeqCst);
+                        }
+                        i
+                    },
+                    |index, value| {
+                        applied.push((index, value));
+                        Ok::<(), ()>(())
+                    },
+                )
+            })
+            .unwrap();
+            applied
+        });
+        assert_eq!(applied, vec![(0, 0), (1, 1), (2, 2)]);
     }
 }

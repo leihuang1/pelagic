@@ -1,7 +1,7 @@
 use num_complex::Complex64;
 
 use super::boundary::{BoundaryCurve, add, dot, scale, subtract};
-use super::ssp::{SegmentState, SoundSpeedModel};
+use super::ssp::{SegmentState, SoundSpeedModel, SoundSpeedSample};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RayState {
@@ -25,8 +25,103 @@ pub(crate) struct StepLimits {
     pub max_depth_m: f64,
 }
 
+/// Specialization hook so `trace_ray` monomorphizes `step_2d` per sound-speed
+/// interpolation kind instead of branching 3× per step inside one large frame.
+pub(crate) trait SspKind {
+    const RANGE_DEPENDENT: bool = false;
+
+    fn evaluate(
+        model: &SoundSpeedModel,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> Result<SoundSpeedSample, &'static str>;
+}
+
+pub(crate) struct AnalyticMunkKind;
+pub(crate) struct N2LinearKind;
+pub(crate) struct CLinearKind;
+pub(crate) struct PchipKind;
+pub(crate) struct CubicSplineKind;
+pub(crate) struct QuadrilateralKind;
+
+impl SspKind for AnalyticMunkKind {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn evaluate(
+        _model: &SoundSpeedModel,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> Result<SoundSpeedSample, &'static str> {
+        Ok(SoundSpeedModel::evaluate_analytic_munk(
+            position_m, segments,
+        ))
+    }
+}
+
+impl SspKind for N2LinearKind {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn evaluate(
+        model: &SoundSpeedModel,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> Result<SoundSpeedSample, &'static str> {
+        Ok(model.evaluate_n2_linear(position_m, segments))
+    }
+}
+
+impl SspKind for CLinearKind {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn evaluate(
+        model: &SoundSpeedModel,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> Result<SoundSpeedSample, &'static str> {
+        Ok(model.evaluate_c_linear(position_m, segments))
+    }
+}
+
+impl SspKind for PchipKind {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn evaluate(
+        model: &SoundSpeedModel,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> Result<SoundSpeedSample, &'static str> {
+        Ok(model.evaluate_pchip(position_m, segments))
+    }
+}
+
+impl SspKind for CubicSplineKind {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn evaluate(
+        model: &SoundSpeedModel,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> Result<SoundSpeedSample, &'static str> {
+        Ok(model.evaluate_cubic_spline(position_m, segments))
+    }
+}
+
+impl SspKind for QuadrilateralKind {
+    const RANGE_DEPENDENT: bool = true;
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn evaluate(
+        model: &SoundSpeedModel,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> Result<SoundSpeedSample, &'static str> {
+        model.evaluate_quadrilateral(position_m, segments)
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn step_2d(
+pub(crate) fn step_2d<K: SspKind>(
     initial: RayState,
     sound_speed: &SoundSpeedModel,
     segments: &mut SegmentState,
@@ -37,13 +132,13 @@ pub(crate) fn step_2d(
     limits: StepLimits,
     consecutive_small_steps: &mut usize,
 ) -> Result<RayState, &'static str> {
-    let sample0 = sound_speed.evaluate(initial.position_m, segments)?;
+    let sample0 = K::evaluate(sound_speed, initial.position_m, segments)?;
     let c0_squared = sample0.speed_mps * sample0.speed_mps;
     let curvature0 = normal_curvature(&initial, &sample0);
     let initial_segments = *segments;
     let mut step_m = limits.base_step_m;
     let unit_tangent0 = scale(initial.tangent, sample0.speed_mps);
-    reduce_step(
+    reduce_step::<K>(
         initial.position_m,
         unit_tangent0,
         initial_segments,
@@ -69,11 +164,11 @@ pub(crate) fn step_2d(
         ..initial
     };
 
-    let sample1 = sound_speed.evaluate(midpoint.position_m, segments)?;
+    let sample1 = K::evaluate(sound_speed, midpoint.position_m, segments)?;
     let c1_squared = sample1.speed_mps * sample1.speed_mps;
     let curvature1 = normal_curvature(&midpoint, &sample1);
     let unit_tangent1 = scale(midpoint.tangent, sample1.speed_mps);
-    reduce_step(
+    reduce_step::<K>(
         initial.position_m,
         unit_tangent1,
         initial_segments,
@@ -87,10 +182,17 @@ pub(crate) fn step_2d(
         consecutive_small_steps,
     );
 
-    let midpoint_weight = step_m / (2.0 * half_step);
-    let initial_weight = 1.0 - midpoint_weight;
-    let weighted_initial_step = step_m * initial_weight;
-    let weighted_midpoint_step = step_m * midpoint_weight;
+    let full_step = 2.0 * half_step;
+    let (weighted_initial_step, weighted_midpoint_step) = step_weights(step_m, full_step);
+    let initial_tangent_step = if weighted_initial_step == 0.0
+        && weighted_initial_step.is_sign_positive()
+        && c0_squared > 0.0
+        && c0_squared.is_finite()
+    {
+        0.0
+    } else {
+        weighted_initial_step / c0_squared
+    };
     let mut final_state = RayState {
         position_m: add(
             add(
@@ -102,7 +204,7 @@ pub(crate) fn step_2d(
         tangent: subtract(
             subtract(
                 initial.tangent,
-                scale(sample0.gradient, weighted_initial_step / c0_squared),
+                scale(sample0.gradient, initial_tangent_step),
             ),
             scale(sample1.gradient, weighted_midpoint_step / c1_squared),
         ),
@@ -121,14 +223,22 @@ pub(crate) fn step_2d(
             scale(midpoint.p, weighted_midpoint_step * sample1.speed_mps),
         ),
         travel_time_s: initial.travel_time_s
-            + weighted_initial_step
-                / Complex64::new(sample0.speed_mps, sample0.imaginary_speed_mps)
-            + weighted_midpoint_step
-                / Complex64::new(sample1.speed_mps, sample1.imaginary_speed_mps),
+            + real_div_complex(
+                weighted_initial_step,
+                sample0.speed_mps,
+                sample0.imaginary_speed_mps,
+                c0_squared,
+            )
+            + real_div_complex(
+                weighted_midpoint_step,
+                sample1.speed_mps,
+                sample1.imaginary_speed_mps,
+                c1_squared,
+            ),
         ..initial
     };
 
-    let sample2 = sound_speed.evaluate(final_state.position_m, segments)?;
+    let sample2 = K::evaluate(sound_speed, final_state.position_m, segments)?;
     final_state.speed_mps = sample2.speed_mps;
     if *segments != initial_segments {
         let gradient_jump = subtract(sample2.gradient, sample0.gradient);
@@ -153,6 +263,44 @@ pub(crate) fn step_2d(
     }
 }
 
+/// Computes `(step_m * (1 - step_m / full_step), step_m * (step_m / full_step))`
+/// bit for bit, skipping the division when `step_m` is positive, finite, and
+/// bit-identical to `full_step` (so `step_m / full_step == 1.0` exactly).
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn step_weights(step_m: f64, full_step: f64) -> (f64, f64) {
+    if step_m > 0.0 && step_m.is_finite() && step_m.to_bits() == full_step.to_bits() {
+        (0.0, step_m)
+    } else {
+        let midpoint_weight = step_m / full_step;
+        let initial_weight = 1.0 - midpoint_weight;
+        (step_m * initial_weight, step_m * midpoint_weight)
+    }
+}
+
+/// `numerator / Complex64::new(re, im)` bit for bit, reusing `re_squared` and
+/// skipping the imaginary division (or all divisions when `numerator == 0.0`)
+/// when the sound speed has no attenuation (`im == +0.0`).
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn real_div_complex(numerator: f64, re: f64, im: f64, re_squared: f64) -> Complex64 {
+    if im.to_bits() == 0
+        && re > 0.0
+        && re_squared > 0.0
+        && re_squared.is_finite()
+        && numerator.is_finite()
+        && numerator.is_sign_positive()
+    {
+        if numerator == 0.0 {
+            Complex64::new(0.0, 0.0)
+        } else {
+            Complex64::new((numerator * re) / re_squared, 0.0)
+        }
+    } else {
+        numerator / Complex64::new(re, im)
+    }
+}
+
 fn normal_curvature(ray: &RayState, sample: &super::ssp::SoundSpeedSample) -> f64 {
     sample.c_rr * ray.tangent[1].powi(2) - 2.0 * sample.c_rz * ray.tangent[0] * ray.tangent[1]
         + sample.c_zz * ray.tangent[0].powi(2)
@@ -161,7 +309,7 @@ fn normal_curvature(ray: &RayState, sample: &super::ssp::SoundSpeedSample) -> f6
 // Measured hot path: called twice in every ray step.
 #[allow(clippy::too_many_arguments, clippy::inline_always)]
 #[inline(always)]
-fn reduce_step(
+fn reduce_step<K: SspKind>(
     initial_position_m: [f64; 2],
     unit_tangent: [f64; 2],
     initial_segments: SegmentState,
@@ -220,7 +368,7 @@ fn reduce_step(
         top_interval[0].max(bottom_interval[0]),
         top_interval[1].min(bottom_interval[1]),
     ];
-    if sound_speed.is_range_dependent() {
+    if K::RANGE_DEPENDENT {
         range_interval[0] = range_interval[0].max(
             sound_speed
                 .range_interface(initial_segments.range)
@@ -277,4 +425,84 @@ fn state_is_finite(state: RayState) -> bool {
         && state.travel_time_s.im.is_finite()
         && state.amplitude.is_finite()
         && state.phase_radians.is_finite()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{real_div_complex, step_weights};
+    use num_complex::Complex64;
+
+    #[test]
+    fn step_weights_matches_reference_bit_for_bit() {
+        let values = [
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            f64::from_bits(2),
+            f64::from_bits(3),
+            f64::MIN_POSITIVE,
+            1.0e-12,
+            1.0,
+            50.0,
+            -50.0,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &step_m in &values {
+            for &full_step in &values {
+                let fast = step_weights(step_m, full_step);
+                let midpoint_weight = step_m / full_step;
+                let initial_weight = 1.0 - midpoint_weight;
+                let reference = (step_m * initial_weight, step_m * midpoint_weight);
+                assert_eq!(
+                    (fast.0.to_bits(), fast.1.to_bits()),
+                    (reference.0.to_bits(), reference.1.to_bits()),
+                    "step_m={step_m:?} full_step={full_step:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_div_complex_matches_num_complex_bit_for_bit() {
+        let numerators = [
+            0.0,
+            -0.0,
+            1.0e-300,
+            1.0,
+            500.0,
+            1.234_567_89e5,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let reals = [
+            0.0,
+            -0.0,
+            1.0e-300,
+            1500.0,
+            1548.52,
+            -1500.0,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let imags = [0.0, -0.0, 1.0e-300, 0.01, -0.01, f64::INFINITY, f64::NAN];
+        for &n in &numerators {
+            for &re in &reals {
+                for &im in &imags {
+                    let fast = real_div_complex(n, re, im, re * re);
+                    let reference = n / Complex64::new(re, im);
+                    assert_eq!(
+                        (fast.re.to_bits(), fast.im.to_bits()),
+                        (reference.re.to_bits(), reference.im.to_bits()),
+                        "n={n:?} re={re:?} im={im:?}"
+                    );
+                }
+            }
+        }
+    }
 }

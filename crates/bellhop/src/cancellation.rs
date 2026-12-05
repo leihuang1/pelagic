@@ -44,3 +44,13 @@ pub(crate) fn check() -> Result<(), &'static str> {
         Ok(())
     }
 }
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn check_token(token: Option<&AtomicBool>) -> Result<(), &'static str> {
+    if token.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err("simulation cancelled")
+    } else {
+        Ok(())
+    }
+}

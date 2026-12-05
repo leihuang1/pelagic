@@ -6,7 +6,9 @@ mod ssp;
 
 use crate::Case;
 use crate::diagnostic::{Diagnostic, DiagnosticReport, SourceLocation};
-use crate::model::{BeamFamily, BoundaryCondition, ReceiverGrid, RunKind, SourceBeamPattern};
+use crate::model::{
+    BeamFamily, BoundaryCondition, ReceiverGrid, RunKind, SourceBeamPattern, SspInterpolation,
+};
 pub use crate::result::*;
 
 use boundary::{BoundaryGeometry, BoundarySide};
@@ -15,15 +17,21 @@ use influence::{
     cerveny_ray_centered, geo_gaussian_cartesian, geo_hat_cartesian, geo_hat_ray_centered,
     scale_arrivals, scale_pressure, simple_gaussian,
 };
-use integrator::{RayState, StepLimits, step_2d};
+use integrator::{
+    AnalyticMunkKind, CLinearKind, CubicSplineKind, N2LinearKind, PchipKind, QuadrilateralKind,
+    RayState, SspKind, StepLimits, step_2d,
+};
 use num_complex::{Complex32, Complex64};
 use reflection::reflect_2d;
 use ssp::{SegmentState, SoundSpeedModel};
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Rays evaluated ahead of the next to apply, per thread.
-const RAYS_PER_THREAD: usize = 4;
+/// Rays evaluated ahead of the next to apply, per thread, for dense fields.
+const FIELD_RAYS_PER_THREAD: usize = 4;
+/// Rays evaluated ahead of the next to apply, per thread, for sparse runs
+/// (arrivals, eigenrays, trajectories) whose recorded products are tiny.
+const SPARSE_RAYS_PER_THREAD: usize = 16;
 /// Recorded ray products waiting to be applied; no ray starts while they hold more.
 const BATCH_BYTES: usize = 256 << 20;
 /// Influence a worker records for one ray; a larger ray is given up and applied
@@ -127,9 +135,14 @@ fn run_inner(
             SourceLocation::file(&case.environment.source_path),
         )));
     }
-    let ray_count = selected_angles(case).len() * case.environment.positions.source_depths_m.len();
+    let ray_count = selected_angles(case)
+        .len()
+        .checked_mul(case.environment.positions.source_depths_m.len())
+        .ok_or_else(|| resource_report(case, "ray count overflowed"))?;
+    let receiver_count = checked_receiver_count(case)
+        .ok_or_else(|| resource_report(case, "receiver count overflowed"))?;
     let requested_field_cells = if field_run {
-        receiver_count(case)
+        receiver_count
             .checked_mul(case.environment.positions.source_depths_m.len())
             .ok_or_else(|| resource_report(case, "field cell count overflowed"))?
     } else {
@@ -198,7 +211,6 @@ fn run_inner(
         max_depth_m: case.environment.trace.max_depth_m,
     };
 
-    let receiver_count = receiver_count(case);
     let reference_max_arrivals = (limits.max_total_arrivals / receiver_count.max(1)).max(10);
     let influence_limits = InfluenceLimits {
         max_arrivals_per_receiver: limits.max_arrivals_per_receiver.min(reference_max_arrivals),
@@ -223,6 +235,28 @@ fn run_inner(
     let mut arrival_sources = Vec::new();
     let mut eigenray_sources = Vec::new();
     let mut field_sources = Vec::new();
+    let depths_sorted = case.environment.run.kind != RunKind::Rays
+        && matches!(
+            case.environment.run.beam_family,
+            Some(BeamFamily::GeometricHatCartesian | BeamFamily::GeometricGaussianCartesian)
+        )
+        && case.environment.run.receiver_grid == ReceiverGrid::Rectilinear
+        && case.environment.positions.receiver_depths_m.is_sorted();
+    let cancel_token = crate::cancellation::current();
+    let angles = selected_angles(case);
+    // Workers trace and evaluate rays ahead; this thread applies them in launch
+    // order, so every sum, merge, limit and error is that of one thread.
+    let workers = crate::parallelism::effective_workers()
+        .min(angles.len())
+        .max(1);
+    let rays_per_thread = if field_run {
+        FIELD_RAYS_PER_THREAD
+    } else {
+        SPARSE_RAYS_PER_THREAD
+    };
+    let window = workers.saturating_mul(rays_per_thread).max(1);
+    let max_recycled_bytes = BATCH_BYTES / window;
+    let max_scratch_bytes = BATCH_BYTES / workers;
     let inputs = RayInputs {
         case,
         sound_speed: &sound_speed,
@@ -230,23 +264,21 @@ fn run_inner(
         step_limits,
         limits,
         angular_spacing_radians,
+        depths_sorted,
+        cancel_token,
         ray_record_bytes,
-        buffers: Mutex::new(Vec::new()),
+        max_scratch_bytes,
         oversized: AtomicBool::new(false),
     };
-    // Workers trace and evaluate rays ahead; this thread applies them in launch
-    // order, so every sum, merge, limit and error is that of one thread.
-    let threads = crate::parallelism::threads();
-    let angles = selected_angles(case);
     for &source_depth_m in &case.environment.positions.source_depths_m {
         let mut rays = Vec::with_capacity(angles.len());
         let mut arrival_receivers = if case.environment.run.kind == RunKind::Arrivals {
-            make_arrival_receivers(case)
+            make_arrival_receivers(case, receiver_count)
         } else {
             Vec::new()
         };
         let mut eigenray_receivers = if case.environment.run.kind == RunKind::Eigenrays {
-            make_eigenray_receivers(case)
+            make_eigenray_receivers(case, receiver_count)
         } else {
             Vec::new()
         };
@@ -258,23 +290,27 @@ fn run_inner(
         let mut source_speed_mps = 0.0;
         // At most the ray points of the rays before any ray still being evaluated.
         let applied_points = AtomicUsize::new(total_points);
-        crate::parallelism::for_each_ordered(
+        crate::parallelism::for_each_ordered_with(
             angles.len(),
-            threads.saturating_mul(RAYS_PER_THREAD),
+            window,
             BATCH_BYTES,
             |ray: &Result<EvaluatedRay, _>| ray.as_ref().map_or(0, EvaluatedRay::bytes),
-            |index| {
+            || Vec::with_capacity(limits.max_steps_per_ray.min(256)),
+            |states_scratch, recycled_effects, index| {
                 evaluate_ray(
                     &inputs,
+                    states_scratch,
+                    recycled_effects,
                     source_depth_m,
                     angles[index],
                     applied_points.load(Ordering::Relaxed),
-                    threads > 1,
+                    workers > 1 && (!field_run || u32::try_from(receiver_count).is_ok()),
                 )
             },
             |index, ray| {
                 let launch_angle_degrees = angles[index];
-                crate::cancellation::check().map_err(|m| resource_report(case, m))?;
+                crate::cancellation::check_token(inputs.cancel_token.as_deref())
+                    .map_err(|m| resource_report(case, m))?;
                 let ray = ray.map_err(|message| {
                     report(Diagnostic::error(
                         "BH0302",
@@ -299,10 +335,15 @@ fn run_inner(
                     ));
                 }
                 applied_points.store(total_points, Ordering::Relaxed);
+                let mut recycled_effects = None;
+                let mut recycled_states = None;
                 match ray.product {
                     RayProduct::OverLimit => unreachable!("the ray-point check rejects this ray"),
                     RayProduct::Trajectory(trajectory) => rays.push(trajectory),
-                    RayProduct::Influence { states, recorded } => {
+                    RayProduct::Influence {
+                        mut states,
+                        recorded,
+                    } => {
                         let mut target = match case.environment.run.kind {
                             RunKind::Eigenrays => {
                                 InfluenceTarget::Eigenrays(&mut eigenray_receivers)
@@ -310,26 +351,42 @@ fn run_inner(
                             RunKind::Arrivals => InfluenceTarget::Arrivals(&mut arrival_receivers),
                             _ => InfluenceTarget::Field(&mut pressure),
                         };
-                        let outcome = match recorded {
-                            Some((mut effects, failure)) => {
-                                let applied = influence::apply(
-                                    &mut effects,
-                                    &mut target,
-                                    &states,
-                                    case.environment.frequency_hz,
-                                    &influence_limits,
-                                    &mut counts,
-                                );
-                                inputs.recycle(effects);
-                                applied.and_then(|()| failure.map_or(Ok(()), Err))
+                        let outcome = if let Some((mut effects, failure)) = recorded {
+                            let applied = influence::apply(
+                                &mut effects,
+                                &mut target,
+                                &states,
+                                case.environment.frequency_hz,
+                                &influence_limits,
+                                &mut counts,
+                            );
+                            let effects_cap = effects.capacity_bytes();
+                            let mut recycled_bytes = 0_usize;
+                            if effects_cap <= max_recycled_bytes {
+                                recycled_effects = Some(effects);
+                                recycled_bytes = effects_cap;
                             }
+                            if !states.is_empty()
+                                && recycled_bytes.saturating_add(
+                                    states
+                                        .capacity()
+                                        .saturating_mul(std::mem::size_of::<RayState>()),
+                                ) <= max_recycled_bytes
+                            {
+                                states.clear();
+                                recycled_states = Some(states);
+                            }
+                            applied.and_then(|()| failure.map_or(Ok(()), Err))
+                        } else {
                             // Apply each effect as it is found, as a single thread does.
-                            None => record_influence(
+                            let outcome = record_influence(
                                 case,
                                 &sound_speed,
                                 &states,
                                 launch_angle_degrees.to_radians(),
                                 angular_spacing_radians,
+                                depths_sorted,
+                                inputs.cancel_token.as_deref(),
                                 &mut Recorder::Apply {
                                     target: &mut target,
                                     coherent: case.environment.run.kind == RunKind::Coherent,
@@ -337,12 +394,27 @@ fn run_inner(
                                     limits: &influence_limits,
                                     counts: &mut counts,
                                 },
-                            ),
+                            );
+                            if states
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<RayState>())
+                                <= max_recycled_bytes
+                            {
+                                states.clear();
+                                recycled_states = Some(states);
+                            }
+                            outcome
                         };
                         outcome.map_err(|message| resource_report(case, message))?;
                     }
                 }
-                Ok(())
+                let recycled = (recycled_effects.is_some() || recycled_states.is_some()).then_some(
+                    RayRecycle {
+                        effects: recycled_effects,
+                        states: recycled_states,
+                    },
+                );
+                Ok(recycled)
             },
         )?;
         match case.environment.run.kind {
@@ -379,16 +451,41 @@ fn run_inner(
                         SourceLocation::file(&case.environment.source_path),
                     )));
                 }
+                let mut samples = Vec::with_capacity(receiver_count);
+                let positions = &case.environment.positions;
+                match case.environment.run.receiver_grid {
+                    ReceiverGrid::Rectilinear => {
+                        let mut pressure_iter = pressure.into_iter();
+                        for &range_m in &positions.receiver_ranges_m {
+                            for &depth_m in &positions.receiver_depths_m {
+                                samples.push(FieldSample {
+                                    range_m,
+                                    depth_m,
+                                    pressure: pressure_iter
+                                        .next()
+                                        .expect("pressure length matches receiver count"),
+                                });
+                            }
+                        }
+                    }
+                    ReceiverGrid::Irregular => {
+                        for ((&range_m, &depth_m), pressure) in positions
+                            .receiver_ranges_m
+                            .iter()
+                            .zip(&positions.receiver_depths_m)
+                            .zip(pressure)
+                        {
+                            samples.push(FieldSample {
+                                range_m,
+                                depth_m,
+                                pressure,
+                            });
+                        }
+                    }
+                }
                 field_sources.push(SourceField {
                     source_depth_m,
-                    samples: receiver_coordinates(case)
-                        .zip(pressure)
-                        .map(|((range_m, depth_m), pressure)| FieldSample {
-                            range_m,
-                            depth_m,
-                            pressure,
-                        })
-                        .collect(),
+                    samples,
                 });
             }
         }
@@ -419,29 +516,13 @@ struct RayInputs<'a> {
     step_limits: StepLimits,
     limits: SimulationLimits,
     angular_spacing_radians: f64,
+    depths_sorted: bool,
+    cancel_token: Option<Arc<AtomicBool>>,
     ray_record_bytes: usize,
-    /// Applied, empty effect buffers. Reusing them keeps a run from allocating
-    /// a fresh influence-sized buffer per ray, which some allocators retain.
-    buffers: Mutex<Vec<Effects>>,
+    max_scratch_bytes: usize,
     /// Set once a ray outgrows `ray_record_bytes`: the calling thread then
     /// applies every later ray itself instead of evaluating it twice.
     oversized: AtomicBool,
-}
-
-impl RayInputs<'_> {
-    fn effects(&self) -> Effects {
-        let recycled = self.buffers.lock().map(|mut buffers| buffers.pop());
-        recycled
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Effects::new(self.case.environment.run.kind))
-    }
-
-    fn recycle(&self, effects: Effects) {
-        if let Ok(mut buffers) = self.buffers.lock() {
-            buffers.push(effects);
-        }
-    }
 }
 
 /// One traced ray and what it contributes, evaluated independently of other rays.
@@ -481,17 +562,51 @@ enum RayProduct {
     },
 }
 
+/// Empty buffers returned by `apply` for reuse by workers under the pipeline lock.
+struct RayRecycle {
+    effects: Option<Effects>,
+    states: Option<Vec<RayState>>,
+}
+
+fn park_states_scratch(
+    states_scratch: &mut Vec<RayState>,
+    mut states: Vec<RayState>,
+    max_bytes: usize,
+) {
+    if states
+        .capacity()
+        .saturating_mul(std::mem::size_of::<RayState>())
+        <= max_bytes
+    {
+        states.clear();
+        *states_scratch = states;
+    }
+}
+
 /// Trace one ray and, when `record`, record its influence without applying it.
 /// `points_before` is at most the ray-point total of the rays before this one.
 fn evaluate_ray(
     inputs: &RayInputs<'_>,
+    states_scratch: &mut Vec<RayState>,
+    recycled: Option<RayRecycle>,
     source_depth_m: f64,
     launch_angle_degrees: f64,
     points_before: usize,
     record: bool,
 ) -> Result<EvaluatedRay, &'static str> {
     let case = inputs.case;
-    let traced = trace_ray(
+    let (recycled_effects, recycled_states) = match recycled {
+        Some(recycle) => (recycle.effects, recycle.states),
+        None => (None, None),
+    };
+    let states_buf = if states_scratch.capacity() > 0 {
+        std::mem::take(states_scratch)
+    } else if let Some(buf) = recycled_states {
+        buf
+    } else {
+        Vec::with_capacity(inputs.limits.max_steps_per_ray.min(256))
+    };
+    let traced = match trace_ray(
         case,
         inputs.sound_speed,
         inputs.boundaries,
@@ -499,33 +614,42 @@ fn evaluate_ray(
         source_depth_m,
         launch_angle_degrees,
         inputs.limits,
-    )?;
+        inputs.cancel_token.as_deref(),
+        states_buf,
+    ) {
+        Ok(traced) => traced,
+        Err((message, states)) => {
+            park_states_scratch(states_scratch, states, inputs.max_scratch_bytes);
+            return Err(message);
+        }
+    };
+    let states_buf = traced.states;
     let kind = case.environment.run.kind;
-    let source_speed_mps = traced.states[0].speed_mps;
-    let point_count = traced.states.len();
+    let source_speed_mps = states_buf[0].speed_mps;
+    let point_count = states_buf.len();
     let product = if points_before.saturating_add(point_count) > inputs.limits.max_total_ray_points
     {
+        park_states_scratch(states_scratch, states_buf, inputs.max_scratch_bytes);
         RayProduct::OverLimit
     } else if kind == RunKind::Rays {
-        RayProduct::Trajectory(trajectory_from_states(
-            launch_angle_degrees,
-            &traced.states,
-            traced.termination,
-        ))
+        let trajectory =
+            trajectory_from_states(launch_angle_degrees, &states_buf, traced.termination);
+        park_states_scratch(states_scratch, states_buf, inputs.max_scratch_bytes);
+        RayProduct::Trajectory(trajectory)
     } else {
         let recorded = if record && !inputs.oversized.load(Ordering::Relaxed) {
-            record_alone(inputs, &traced.states, launch_angle_degrees)
+            record_alone(inputs, &states_buf, launch_angle_degrees, recycled_effects)
         } else {
             None
         };
-        RayProduct::Influence {
-            states: if kind == RunKind::Eigenrays || recorded.is_none() {
-                traced.states
-            } else {
-                Vec::new()
-            },
-            recorded,
-        }
+        let keep_states = kind == RunKind::Eigenrays || recorded.is_none();
+        let states = if keep_states {
+            states_buf
+        } else {
+            park_states_scratch(states_scratch, states_buf, inputs.max_scratch_bytes);
+            Vec::new()
+        };
+        RayProduct::Influence { states, recorded }
     };
     Ok(EvaluatedRay {
         source_speed_mps,
@@ -540,8 +664,10 @@ fn record_alone(
     inputs: &RayInputs<'_>,
     states: &[RayState],
     launch_angle_degrees: f64,
+    recycled_effects: Option<Effects>,
 ) -> Option<(Effects, Option<&'static str>)> {
-    let mut effects = inputs.effects();
+    let mut effects =
+        recycled_effects.unwrap_or_else(|| Effects::new(inputs.case.environment.run.kind));
     let mut recorder = Recorder::Record {
         effects: &mut effects,
         limit: inputs.ray_record_bytes,
@@ -553,24 +679,27 @@ fn record_alone(
         states,
         launch_angle_degrees.to_radians(),
         inputs.angular_spacing_radians,
+        inputs.depths_sorted,
+        inputs.cancel_token.as_deref(),
         &mut recorder,
     )
     .err();
     if recorder.is_full() {
         inputs.oversized.store(true, Ordering::Relaxed);
-        effects.clear();
-        inputs.recycle(effects);
         return None;
     }
     Some((effects, failure))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_influence(
     case: &Case,
     sound_speed: &SoundSpeedModel,
     states: &[RayState],
     launch_angle_radians: f64,
     angular_spacing_radians: f64,
+    depths_sorted: bool,
+    cancel_token: Option<&AtomicBool>,
     recorder: &mut Recorder<'_, '_>,
 ) -> Result<(), &'static str> {
     match case.environment.run.beam_family {
@@ -579,6 +708,8 @@ fn record_influence(
             states,
             launch_angle_radians,
             angular_spacing_radians,
+            depths_sorted,
+            cancel_token,
             recorder,
         ),
         Some(BeamFamily::GeometricHatRayCentered) => geo_hat_ray_centered(
@@ -593,6 +724,8 @@ fn record_influence(
             states,
             launch_angle_radians,
             angular_spacing_radians,
+            depths_sorted,
+            cancel_token,
             recorder,
         ),
         Some(BeamFamily::SimpleGaussian) => simple_gaussian(
@@ -622,54 +755,62 @@ fn record_influence(
     }
 }
 
-fn receiver_count(case: &Case) -> usize {
+fn checked_receiver_count(case: &Case) -> Option<usize> {
     match case.environment.run.receiver_grid {
-        ReceiverGrid::Rectilinear => {
-            case.environment.positions.receiver_ranges_m.len()
-                * case.environment.positions.receiver_depths_m.len()
-        }
-        ReceiverGrid::Irregular => case.environment.positions.receiver_ranges_m.len(),
+        ReceiverGrid::Rectilinear => case
+            .environment
+            .positions
+            .receiver_ranges_m
+            .len()
+            .checked_mul(case.environment.positions.receiver_depths_m.len()),
+        ReceiverGrid::Irregular => Some(case.environment.positions.receiver_ranges_m.len()),
     }
 }
 
-fn make_arrival_receivers(case: &Case) -> Vec<ReceiverArrivals> {
-    receiver_coordinates(case)
-        .map(|(range_m, depth_m)| ReceiverArrivals {
+fn make_arrival_receivers(case: &Case, receiver_count: usize) -> Vec<ReceiverArrivals> {
+    let mut receivers = Vec::with_capacity(receiver_count);
+    for_each_receiver_coordinate(case, |range_m, depth_m| {
+        receivers.push(ReceiverArrivals {
             range_m,
             depth_m,
             arrivals: Vec::new(),
-        })
-        .collect()
+        });
+    });
+    receivers
 }
 
-fn make_eigenray_receivers(case: &Case) -> Vec<ReceiverEigenrays> {
-    receiver_coordinates(case)
-        .map(|(range_m, depth_m)| ReceiverEigenrays {
+fn make_eigenray_receivers(case: &Case, receiver_count: usize) -> Vec<ReceiverEigenrays> {
+    let mut receivers = Vec::with_capacity(receiver_count);
+    for_each_receiver_coordinate(case, |range_m, depth_m| {
+        receivers.push(ReceiverEigenrays {
             range_m,
             depth_m,
             eigenrays: Vec::new(),
-        })
-        .collect()
+        });
+    });
+    receivers
 }
 
-fn receiver_coordinates(case: &Case) -> impl Iterator<Item = (f64, f64)> + '_ {
+fn for_each_receiver_coordinate(case: &Case, mut visit: impl FnMut(f64, f64)) {
     let positions = &case.environment.positions;
-    positions
-        .receiver_ranges_m
-        .iter()
-        .enumerate()
-        .flat_map(
-            move |(range_index, &range_m)| match case.environment.run.receiver_grid {
-                ReceiverGrid::Rectilinear => positions
-                    .receiver_depths_m
-                    .iter()
-                    .map(move |&depth_m| (range_m, depth_m))
-                    .collect::<Vec<_>>(),
-                ReceiverGrid::Irregular => {
-                    vec![(range_m, positions.receiver_depths_m[range_index])]
+    match case.environment.run.receiver_grid {
+        ReceiverGrid::Rectilinear => {
+            for &range_m in &positions.receiver_ranges_m {
+                for &depth_m in &positions.receiver_depths_m {
+                    visit(range_m, depth_m);
                 }
-            },
-        )
+            }
+        }
+        ReceiverGrid::Irregular => {
+            for (&range_m, &depth_m) in positions
+                .receiver_ranges_m
+                .iter()
+                .zip(&positions.receiver_depths_m)
+            {
+                visit(range_m, depth_m);
+            }
+        }
+    }
 }
 
 struct TracedRay {
@@ -677,7 +818,7 @@ struct TracedRay {
     termination: RayTermination,
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn trace_ray(
     case: &Case,
     sound_speed: &SoundSpeedModel,
@@ -686,10 +827,98 @@ fn trace_ray(
     source_depth_m: f64,
     launch_angle_degrees: f64,
     limits: SimulationLimits,
-) -> Result<TracedRay, &'static str> {
+    cancel_token: Option<&AtomicBool>,
+    states: Vec<RayState>,
+) -> Result<TracedRay, (&'static str, Vec<RayState>)> {
+    match sound_speed.kind() {
+        SspInterpolation::AnalyticMunk => trace_ray_with::<AnalyticMunkKind>(
+            case,
+            sound_speed,
+            boundaries,
+            step_limits,
+            source_depth_m,
+            launch_angle_degrees,
+            limits,
+            cancel_token,
+            states,
+        ),
+        SspInterpolation::N2Linear => trace_ray_with::<N2LinearKind>(
+            case,
+            sound_speed,
+            boundaries,
+            step_limits,
+            source_depth_m,
+            launch_angle_degrees,
+            limits,
+            cancel_token,
+            states,
+        ),
+        SspInterpolation::CLinear => trace_ray_with::<CLinearKind>(
+            case,
+            sound_speed,
+            boundaries,
+            step_limits,
+            source_depth_m,
+            launch_angle_degrees,
+            limits,
+            cancel_token,
+            states,
+        ),
+        SspInterpolation::Pchip => trace_ray_with::<PchipKind>(
+            case,
+            sound_speed,
+            boundaries,
+            step_limits,
+            source_depth_m,
+            launch_angle_degrees,
+            limits,
+            cancel_token,
+            states,
+        ),
+        SspInterpolation::CubicSpline => trace_ray_with::<CubicSplineKind>(
+            case,
+            sound_speed,
+            boundaries,
+            step_limits,
+            source_depth_m,
+            launch_angle_degrees,
+            limits,
+            cancel_token,
+            states,
+        ),
+        SspInterpolation::Quadrilateral => trace_ray_with::<QuadrilateralKind>(
+            case,
+            sound_speed,
+            boundaries,
+            step_limits,
+            source_depth_m,
+            launch_angle_degrees,
+            limits,
+            cancel_token,
+            states,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn trace_ray_with<K: SspKind>(
+    case: &Case,
+    sound_speed: &SoundSpeedModel,
+    boundaries: &BoundaryGeometry,
+    step_limits: StepLimits,
+    source_depth_m: f64,
+    launch_angle_degrees: f64,
+    limits: SimulationLimits,
+    cancel_token: Option<&AtomicBool>,
+    mut states: Vec<RayState>,
+) -> Result<TracedRay, (&'static str, Vec<RayState>)> {
+    states.clear();
     let mut sound_segments = SegmentState::default();
     let source_position_m = [0.0, source_depth_m];
-    let source_sample = sound_speed.evaluate(source_position_m, &mut sound_segments)?;
+    let source_sample = match K::evaluate(sound_speed, source_position_m, &mut sound_segments) {
+        Ok(sample) => sample,
+        Err(message) => return Err((message, states)),
+    };
     let launch_angle_radians = launch_angle_degrees.to_radians();
     let mut amplitude = source_amplitude(case.source_beam_pattern.as_ref(), launch_angle_degrees);
     if case.environment.run.kind == RunKind::SemiCoherent {
@@ -729,7 +958,6 @@ fn trace_ray(
         top_bounces: 0,
         bottom_bounces: 0,
     };
-    let mut states = Vec::with_capacity(limits.max_steps_per_ray.min(4096));
     states.push(initial);
     let mut top_segment = boundaries.top.segment_for_range(0.0);
     let mut bottom_segment = boundaries.bottom.segment_for_range(0.0);
@@ -749,11 +977,13 @@ fn trace_ray(
     let mut consecutive_small_steps = 0_usize;
     let mut termination = RayTermination::StepLimit;
     while states.len() < limits.max_steps_per_ray {
-        if states.len() % 256 == 0 {
-            crate::cancellation::check()?;
+        if states.len().is_multiple_of(256)
+            && let Err(message) = crate::cancellation::check_token(cancel_token)
+        {
+            return Err((message, states));
         }
         let incident = *states.last().expect("initial state is present");
-        let stepped = step_2d(
+        let stepped = match step_2d::<K>(
             incident,
             sound_speed,
             &mut sound_segments,
@@ -763,7 +993,10 @@ fn trace_ray(
             bottom_segment,
             step_limits,
             &mut consecutive_small_steps,
-        )?;
+        ) {
+            Ok(stepped) => stepped,
+            Err(message) => return Err((message, states)),
+        };
         states.push(stepped);
 
         let top_interval = boundaries.top.range_interval(top_segment);
@@ -790,7 +1023,7 @@ fn trace_ray(
             let (tangent, normal) = boundaries
                 .top
                 .reflection_frame(stepped.position_m, top_segment);
-            let reflected = reflect_2d(
+            let reflected = match reflect_2d(
                 stepped,
                 BoundarySide::Top,
                 boundaries.top.segment(top_segment),
@@ -803,7 +1036,10 @@ fn trace_ray(
                 sound_speed,
                 &mut sound_segments,
                 case.environment.run.beam_shift,
-            )?;
+            ) {
+                Ok(reflected) => reflected,
+                Err(message) => return Err((message, states)),
+            };
             states.push(reflected);
             ending_top_distance = boundaries
                 .top
@@ -818,7 +1054,7 @@ fn trace_ray(
             let (tangent, normal) = boundaries
                 .bottom
                 .reflection_frame(stepped.position_m, bottom_segment);
-            let reflected = reflect_2d(
+            let reflected = match reflect_2d(
                 stepped,
                 BoundarySide::Bottom,
                 boundaries.bottom.segment(bottom_segment),
@@ -831,7 +1067,10 @@ fn trace_ray(
                 sound_speed,
                 &mut sound_segments,
                 case.environment.run.beam_shift,
-            )?;
+            ) {
+                Ok(reflected) => reflected,
+                Err(message) => return Err((message, states)),
+            };
             states.push(reflected);
             ending_top_distance = boundaries
                 .top
@@ -983,5 +1222,116 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Regression for Blocker #1: a valid cubic-spline case whose interpolated
+    /// sound speed goes negative can invert the depth window bounds; slicing
+    /// must treat an inverted window as empty instead of panicking.
+    #[test]
+    fn negative_spline_sound_speed_inverted_depth_window_returns_empty_arrivals() {
+        const CASE_JSON: &[u8] =
+            include_bytes!("../../../../examples/cases/bellhop/field-g/field-g.json");
+
+        let loaded = crate::json::load_case_document(CASE_JSON).unwrap();
+        let mut definition = loaded.value.into_definition();
+        definition.environment.frequency_hz = 1.0e-100;
+        definition.environment.top_options.interpolation = SspInterpolation::CubicSpline;
+        definition.environment.top_options.development_options = true;
+        definition.environment.run.kind = RunKind::Arrivals;
+        definition.environment.run.arrival_encoding =
+            Some(crate::model::LegacyArrivalEncoding::Ascii);
+        definition.environment.run.beam_family = Some(BeamFamily::GeometricGaussianCartesian);
+        let template = definition.environment.sound_speed.points[0].clone();
+        definition.environment.sound_speed.top_depth_m = 0.0;
+        definition.environment.sound_speed.bottom_depth_m = 3.0;
+        definition.environment.sound_speed.points = [
+            (0.0, 1.0e-100),
+            (1.0, 1.0e-100),
+            (2.0, 1.0e-100),
+            (3.0, 1.0e-98),
+        ]
+        .into_iter()
+        .map(|(depth_m, speed)| {
+            let mut point = template.clone();
+            point.depth_m = depth_m;
+            point.compressional_speed_mps = speed;
+            point
+        })
+        .collect();
+        definition.environment.positions.source_depths_m = vec![1.5];
+        definition.environment.positions.receiver_depths_m = vec![1.5];
+        definition.environment.positions.receiver_ranges_m = vec![5.0e-231];
+        definition.environment.trace.step_m = 1.0e-230;
+        definition.environment.trace.max_depth_m = 10.0;
+        definition.environment.trace.max_range_m = 1.0;
+        definition.environment.trace.launch_angles_degrees = vec![0.0, 1.0e230];
+        definition.environment.trace.selected_launch_angle = Some(1);
+
+        let case = Case::from_definition(definition).unwrap().value;
+        for threads in [1, 4] {
+            let result =
+                crate::parallelism::with_threads(NonZeroUsize::new(threads).unwrap(), || {
+                    run(&case, SimulationLimits::default())
+                })
+                .unwrap();
+            assert_eq!(result.arrival_sources.len(), 1);
+            assert!(
+                result.arrival_sources[0]
+                    .receivers
+                    .iter()
+                    .all(|receiver| receiver.arrivals.is_empty()),
+                "expected empty arrivals with {threads} threads"
+            );
+        }
+    }
+
+    /// Regression for Bug #2: when step reduction underflows `step_m` and
+    /// `full_step` to `+0.0`, `0.0 / 0.0` must still yield `NaN` (`BH0302`)
+    /// rather than taking the `step_m == full_step` fast path as weight `1.0`.
+    #[test]
+    fn subnormal_step_underflow_returns_bh0302() {
+        const CASE_JSON: &[u8] =
+            include_bytes!("../../../../examples/cases/bellhop/field-g/field-g.json");
+
+        let loaded = crate::json::load_case_document(CASE_JSON).unwrap();
+        let mut definition = loaded.value.into_definition();
+        definition.environment.run.kind = RunKind::Rays;
+        definition.environment.run.beam_family = None;
+        definition.environment.top_options.interpolation = SspInterpolation::CLinear;
+        let template = definition.environment.sound_speed.points[0].clone();
+        definition.environment.sound_speed.top_depth_m = 0.0;
+        definition.environment.sound_speed.bottom_depth_m = 100.0;
+        definition.environment.sound_speed.points = [(0.0, 1500.0), (100.0, 1500.0)]
+            .into_iter()
+            .map(|(depth_m, speed)| {
+                let mut point = template.clone();
+                point.depth_m = depth_m;
+                point.compressional_speed_mps = speed;
+                point
+            })
+            .collect();
+        definition.environment.positions.source_depths_m = vec![50.0];
+        definition.environment.positions.receiver_depths_m = vec![50.0];
+        definition.environment.positions.receiver_ranges_m = vec![10.0];
+        let tiny = f64::from_bits(2);
+        definition.environment.trace.step_m = tiny;
+        definition.environment.trace.max_range_m = tiny;
+        definition.environment.trace.max_depth_m = 100.0;
+        definition.environment.trace.launch_angles_degrees = vec![0.0];
+        definition.environment.trace.selected_launch_angle = None;
+
+        let case = Case::from_definition(definition).unwrap().value;
+        let limits = SimulationLimits {
+            max_steps_per_ray: 4,
+            ..SimulationLimits::default()
+        };
+        let report = run(&case, limits).unwrap_err();
+        assert!(
+            report
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.code == "BH0302"),
+            "expected BH0302 diagnostic, got {report:?}"
+        );
     }
 }

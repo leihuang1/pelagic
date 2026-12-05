@@ -94,10 +94,12 @@ pub(crate) fn reflect_2d(
                 boundary_segment.material.as_ref(),
                 incident.position_m[1],
             );
+            let water_density_g_cm3 =
+                sound_speed.density_at(incident.position_m[1], sound_speed_segments.depth);
             apply_half_space_reflection(
                 &mut reflected,
                 incident,
-                sample.density_g_cm3,
+                water_density_g_cm3,
                 properties,
                 tangent_component,
                 normal_component,
@@ -113,10 +115,12 @@ pub(crate) fn reflect_2d(
                     segment_material_properties(environment, material, incident.position_m[1])
                 },
             );
+            let water_density_g_cm3 =
+                sound_speed.density_at(incident.position_m[1], sound_speed_segments.depth);
             apply_half_space_reflection(
                 &mut reflected,
                 incident,
-                sample.density_g_cm3,
+                water_density_g_cm3,
                 properties,
                 tangent_component,
                 normal_component,
@@ -388,18 +392,20 @@ fn interpolate_internal_reflection(
     let right = points.partition_point(|point| point.horizontal_wavenumber_squared <= x.re);
     let left = right.saturating_sub(1).min(points.len() - 2);
     let right = (left + 2).min(points.len() - 1);
+    let count = right - left + 1;
     let power = points[left].decimal_power;
-    let mut abscissas = Vec::with_capacity(right - left + 1);
-    let mut f_values = Vec::with_capacity(right - left + 1);
-    let mut g_values = Vec::with_capacity(right - left + 1);
-    for point in &points[left..=right] {
+    let zero = Complex64::new(0.0, 0.0);
+    let mut abscissas = [zero; 3];
+    let mut f_values = [zero; 3];
+    let mut g_values = [zero; 3];
+    for (slot, point) in points[left..=right].iter().enumerate() {
         let scale = 10.0_f64.powi(point.decimal_power - power);
-        abscissas.push(Complex64::new(point.horizontal_wavenumber_squared, 0.0));
-        f_values.push(point.f * scale);
-        g_values.push(point.g * scale);
+        abscissas[slot] = Complex64::new(point.horizontal_wavenumber_squared, 0.0);
+        f_values[slot] = point.f * scale;
+        g_values[slot] = point.g * scale;
     }
-    let f = polynomial(x, &abscissas, &f_values);
-    let g = polynomial(x, &abscissas, &g_values);
+    let f = polynomial(x, &abscissas[..count], &f_values[..count]);
+    let g = polynomial(x, &abscissas[..count], &g_values[..count]);
     if f.re.is_finite() && f.im.is_finite() && g.re.is_finite() && g.im.is_finite() {
         Ok((f, g))
     } else {
@@ -408,10 +414,16 @@ fn interpolate_internal_reflection(
 }
 
 fn polynomial(x: Complex64, abscissas: &[Complex64], values: &[Complex64]) -> Complex64 {
-    let mut interpolated = values.to_vec();
-    let offsets: Vec<Complex64> = abscissas.iter().map(|&value| value - x).collect();
-    for order in 1..abscissas.len() {
-        for index in 0..abscissas.len() - order {
+    let count = abscissas.len();
+    let zero = Complex64::new(0.0, 0.0);
+    let mut interpolated = [zero; 3];
+    let mut offsets = [zero; 3];
+    for index in 0..count {
+        interpolated[index] = values[index];
+        offsets[index] = abscissas[index] - x;
+    }
+    for order in 1..count {
+        for index in 0..count - order {
             interpolated[index] = (offsets[index + order] * interpolated[index]
                 - offsets[index] * interpolated[index + 1])
                 / (offsets[index + order] - offsets[index]);

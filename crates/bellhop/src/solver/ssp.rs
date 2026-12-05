@@ -20,7 +20,6 @@ pub(crate) struct SoundSpeedSample {
     pub c_rr: f64,
     pub c_rz: f64,
     pub c_zz: f64,
-    pub density_g_cm3: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +29,8 @@ pub(crate) struct SoundSpeedModel {
     speeds: Vec<Complex64>,
     densities_g_cm3: Vec<f64>,
     linear_slopes: Vec<Complex64>,
+    n2_speeds: Vec<Complex64>,
+    n2_slopes: Vec<Complex64>,
     pchip_coefficients: Vec<[Complex64; 4]>,
     spline_coefficients: Vec<[Complex64; 4]>,
     range_field: Option<RangeField>,
@@ -43,6 +44,7 @@ struct RangeField {
 }
 
 impl SoundSpeedModel {
+    #[allow(clippy::too_many_lines)]
     pub fn new(case: &Case) -> Result<Self, Diagnostic> {
         let environment = &case.environment;
         let kind = environment.top_options.interpolation;
@@ -56,6 +58,8 @@ impl SoundSpeedModel {
                 speeds: Vec::new(),
                 densities_g_cm3: Vec::new(),
                 linear_slopes: Vec::new(),
+                n2_speeds: Vec::new(),
+                n2_slopes: Vec::new(),
                 pchip_coefficients: Vec::new(),
                 spline_coefficients: Vec::new(),
                 range_field: None,
@@ -80,7 +84,21 @@ impl SoundSpeedModel {
             ));
         }
         let densities_g_cm3 = points.iter().map(|point| point.density_g_cm3).collect();
-        let linear_slopes = interval_slopes(&depths_m, &speeds);
+        let linear_slopes = if kind == SspInterpolation::CLinear {
+            interval_slopes(&depths_m, &speeds)
+        } else {
+            Vec::new()
+        };
+        let (n2_speeds, n2_slopes) = if kind == SspInterpolation::N2Linear {
+            let n2_speeds: Vec<Complex64> = speeds
+                .iter()
+                .map(|&speed| Complex64::new(1.0, 0.0) / (speed * speed))
+                .collect();
+            let n2_slopes = interval_slopes(&depths_m, &n2_speeds);
+            (n2_speeds, n2_slopes)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let pchip_coefficients = if kind == SspInterpolation::Pchip {
             pchip(&depths_m, &speeds)
         } else {
@@ -88,6 +106,14 @@ impl SoundSpeedModel {
         };
         let spline_coefficients = if kind == SspInterpolation::CubicSpline {
             cubic_spline(&depths_m, &speeds, None, None)
+        } else {
+            Vec::new()
+        };
+        let speeds = if matches!(
+            kind,
+            SspInterpolation::CLinear | SspInterpolation::Quadrilateral
+        ) {
+            speeds
         } else {
             Vec::new()
         };
@@ -126,10 +152,27 @@ impl SoundSpeedModel {
             speeds,
             densities_g_cm3,
             linear_slopes,
+            n2_speeds,
+            n2_slopes,
             pchip_coefficients,
             spline_coefficients,
             range_field,
         })
+    }
+
+    pub fn kind(&self) -> SspInterpolation {
+        self.kind
+    }
+
+    /// Interpolates water density at `depth_m` in `depth_segment` (only needed on boundary reflections).
+    pub fn density_at(&self, depth_m: f64, depth_segment: usize) -> f64 {
+        if self.kind == SspInterpolation::AnalyticMunk {
+            return 1.0;
+        }
+        let depth_delta = self.depths_m[depth_segment + 1] - self.depths_m[depth_segment];
+        let depth_fraction = (depth_m - self.depths_m[depth_segment]) / depth_delta;
+        (1.0 - depth_fraction) * self.densities_g_cm3[depth_segment]
+            + depth_fraction * self.densities_g_cm3[depth_segment + 1]
     }
 
     // Measured hot path: called three times in every ray step, which uses only some fields.
@@ -140,106 +183,144 @@ impl SoundSpeedModel {
         position_m: [f64; 2],
         segments: &mut SegmentState,
     ) -> Result<SoundSpeedSample, &'static str> {
-        if self.kind == SspInterpolation::AnalyticMunk {
-            segments.depth = 0;
-            return Ok(analytic_munk(position_m[1]));
+        match self.kind {
+            SspInterpolation::AnalyticMunk => {
+                Ok(Self::evaluate_analytic_munk(position_m, segments))
+            }
+            SspInterpolation::N2Linear => Ok(self.evaluate_n2_linear(position_m, segments)),
+            SspInterpolation::CLinear => Ok(self.evaluate_c_linear(position_m, segments)),
+            SspInterpolation::Pchip => Ok(self.evaluate_pchip(position_m, segments)),
+            SspInterpolation::CubicSpline => Ok(self.evaluate_cubic_spline(position_m, segments)),
+            SspInterpolation::Quadrilateral => self.evaluate_quadrilateral(position_m, segments),
         }
+    }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub fn evaluate_analytic_munk(
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> SoundSpeedSample {
+        segments.depth = 0;
+        analytic_munk(position_m[1])
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub fn evaluate_n2_linear(
+        &self,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> SoundSpeedSample {
         update_depth_segment(position_m[1], &self.depths_m, &mut segments.depth);
         let depth_segment = segments.depth;
         let depth_delta = self.depths_m[depth_segment + 1] - self.depths_m[depth_segment];
         let depth_fraction = (position_m[1] - self.depths_m[depth_segment]) / depth_delta;
-        let density_g_cm3 = (1.0 - depth_fraction) * self.densities_g_cm3[depth_segment]
-            + depth_fraction * self.densities_g_cm3[depth_segment + 1];
-
-        match self.kind {
-            SspInterpolation::N2Linear => {
-                let n2_left = Complex64::new(1.0, 0.0)
-                    / (self.speeds[depth_segment] * self.speeds[depth_segment]);
-                let n2_right = Complex64::new(1.0, 0.0)
-                    / (self.speeds[depth_segment + 1] * self.speeds[depth_segment + 1]);
-                let n2_slope = (n2_right - n2_left) / depth_delta;
-                let speed = Complex64::new(1.0, 0.0)
-                    / ((1.0 - depth_fraction) * n2_left + depth_fraction * n2_right).sqrt();
-                let gradient_z = -0.5 * speed.re.powi(3) * n2_slope.re;
-                Ok(SoundSpeedSample {
-                    speed_mps: speed.re,
-                    imaginary_speed_mps: speed.im,
-                    gradient: [0.0, gradient_z],
-                    c_rr: 0.0,
-                    c_rz: 0.0,
-                    c_zz: 3.0 * gradient_z * gradient_z / speed.re,
-                    density_g_cm3,
-                })
+        let n2_left = self.n2_speeds[depth_segment];
+        let n2_right = self.n2_speeds[depth_segment + 1];
+        let n2_slope = self.n2_slopes[depth_segment];
+        let n2 = (1.0 - depth_fraction) * n2_left + depth_fraction * n2_right;
+        let speed = if n2.re > 0.0 && n2.im == 0.0 {
+            let root = n2.re.sqrt();
+            let norm_sqr = root * root;
+            if norm_sqr > 0.0 && norm_sqr.is_finite() {
+                Complex64::new(root / norm_sqr, 0.0)
+            } else {
+                Complex64::new(1.0, 0.0) / n2.sqrt()
             }
-            SspInterpolation::CLinear => {
-                let speed = self.speeds[depth_segment]
-                    + (position_m[1] - self.depths_m[depth_segment])
-                        * self.linear_slopes[depth_segment];
-                Ok(SoundSpeedSample {
-                    speed_mps: speed.re,
-                    imaginary_speed_mps: speed.im,
-                    gradient: [0.0, self.linear_slopes[depth_segment].re],
-                    c_rr: 0.0,
-                    c_rz: 0.0,
-                    c_zz: 0.0,
-                    density_g_cm3,
-                })
-            }
-            SspInterpolation::Pchip => {
-                let x = position_m[1] - self.depths_m[depth_segment];
-                let coefficient = self.pchip_coefficients[depth_segment];
-                let speed = coefficient[0]
-                    + (coefficient[1] + (coefficient[2] + coefficient[3] * x) * x) * x;
-                let gradient_z =
-                    (coefficient[1] + (2.0 * coefficient[2] + 3.0 * coefficient[3] * x) * x).re;
-                Ok(SoundSpeedSample {
-                    speed_mps: speed.re,
-                    imaginary_speed_mps: speed.im,
-                    gradient: [0.0, gradient_z],
-                    c_rr: 0.0,
-                    c_rz: 0.0,
-                    c_zz: (2.0 * coefficient[2] + 6.0 * coefficient[3] * x).re,
-                    density_g_cm3,
-                })
-            }
-            SspInterpolation::CubicSpline => {
-                let x = position_m[1] - self.depths_m[depth_segment];
-                let coefficient = self.spline_coefficients[depth_segment];
-                let speed = coefficient[0]
-                    + x * (coefficient[1] + x * (0.5 * coefficient[2] + x * coefficient[3] / 6.0));
-                let gradient_z =
-                    (coefficient[1] + x * (coefficient[2] + 0.5 * x * coefficient[3])).re;
-                Ok(SoundSpeedSample {
-                    speed_mps: speed.re,
-                    imaginary_speed_mps: speed.im,
-                    gradient: [0.0, gradient_z],
-                    c_rr: 0.0,
-                    c_rz: 0.0,
-                    c_zz: (coefficient[2] + x * coefficient[3]).re,
-                    density_g_cm3,
-                })
-            }
-            SspInterpolation::Quadrilateral => self.evaluate_quadrilateral(
-                position_m,
-                segments,
-                depth_segment,
-                depth_fraction,
-                density_g_cm3,
-            ),
-            SspInterpolation::AnalyticMunk => unreachable!("handled above"),
+        } else {
+            Complex64::new(1.0, 0.0) / n2.sqrt()
+        };
+        let gradient_z = -0.5 * speed.re.powi(3) * n2_slope.re;
+        SoundSpeedSample {
+            speed_mps: speed.re,
+            imaginary_speed_mps: speed.im,
+            gradient: [0.0, gradient_z],
+            c_rr: 0.0,
+            c_rz: 0.0,
+            c_zz: 3.0 * gradient_z * gradient_z / speed.re,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_quadrilateral(
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub fn evaluate_c_linear(
         &self,
         position_m: [f64; 2],
         segments: &mut SegmentState,
-        depth_segment: usize,
-        depth_fraction: f64,
-        density_g_cm3: f64,
+    ) -> SoundSpeedSample {
+        update_depth_segment(position_m[1], &self.depths_m, &mut segments.depth);
+        let depth_segment = segments.depth;
+        let speed = self.speeds[depth_segment]
+            + (position_m[1] - self.depths_m[depth_segment]) * self.linear_slopes[depth_segment];
+        SoundSpeedSample {
+            speed_mps: speed.re,
+            imaginary_speed_mps: speed.im,
+            gradient: [0.0, self.linear_slopes[depth_segment].re],
+            c_rr: 0.0,
+            c_rz: 0.0,
+            c_zz: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub fn evaluate_pchip(
+        &self,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> SoundSpeedSample {
+        update_depth_segment(position_m[1], &self.depths_m, &mut segments.depth);
+        let depth_segment = segments.depth;
+        let x = position_m[1] - self.depths_m[depth_segment];
+        let coefficient = self.pchip_coefficients[depth_segment];
+        let speed =
+            coefficient[0] + (coefficient[1] + (coefficient[2] + coefficient[3] * x) * x) * x;
+        let gradient_z =
+            (coefficient[1] + (2.0 * coefficient[2] + 3.0 * coefficient[3] * x) * x).re;
+        SoundSpeedSample {
+            speed_mps: speed.re,
+            imaginary_speed_mps: speed.im,
+            gradient: [0.0, gradient_z],
+            c_rr: 0.0,
+            c_rz: 0.0,
+            c_zz: (2.0 * coefficient[2] + 6.0 * coefficient[3] * x).re,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub fn evaluate_cubic_spline(
+        &self,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
+    ) -> SoundSpeedSample {
+        update_depth_segment(position_m[1], &self.depths_m, &mut segments.depth);
+        let depth_segment = segments.depth;
+        let x = position_m[1] - self.depths_m[depth_segment];
+        let coefficient = self.spline_coefficients[depth_segment];
+        let speed = coefficient[0]
+            + x * (coefficient[1] + x * (0.5 * coefficient[2] + x * coefficient[3] / 6.0));
+        let gradient_z = (coefficient[1] + x * (coefficient[2] + 0.5 * x * coefficient[3])).re;
+        SoundSpeedSample {
+            speed_mps: speed.re,
+            imaginary_speed_mps: speed.im,
+            gradient: [0.0, gradient_z],
+            c_rr: 0.0,
+            c_rz: 0.0,
+            c_zz: (coefficient[2] + x * coefficient[3]).re,
+        }
+    }
+
+    pub fn evaluate_quadrilateral(
+        &self,
+        position_m: [f64; 2],
+        segments: &mut SegmentState,
     ) -> Result<SoundSpeedSample, &'static str> {
+        update_depth_segment(position_m[1], &self.depths_m, &mut segments.depth);
+        let depth_segment = segments.depth;
+        let depth_delta = self.depths_m[depth_segment + 1] - self.depths_m[depth_segment];
+        let depth_fraction = (position_m[1] - self.depths_m[depth_segment]) / depth_delta;
         let field = self.range_field.as_ref().expect("constructed for Q SSP");
         if position_m[0] < field.ranges_m[0]
             || position_m[0] > field.ranges_m[field.ranges_m.len() - 1]
@@ -271,7 +352,6 @@ impl SoundSpeedModel {
             c_rr: 0.0,
             c_rz: (vertical_gradient_right - vertical_gradient_left) / range_delta,
             c_zz: 0.0,
-            density_g_cm3,
         })
     }
 
@@ -281,10 +361,6 @@ impl SoundSpeedModel {
 
     pub fn range_interface(&self, index: usize) -> Option<f64> {
         self.range_field.as_ref().map(|field| field.ranges_m[index])
-    }
-
-    pub fn is_range_dependent(&self) -> bool {
-        self.range_field.is_some()
     }
 }
 
@@ -643,7 +719,6 @@ fn analytic_munk(depth_m: f64) -> SoundSpeedSample {
         c_rr: 0.0,
         c_rz: 0.0,
         c_zz: base_speed * 0.007_37 * exponential * scaled_depth_derivative.powi(2),
-        density_g_cm3: 1.0,
     }
 }
 
@@ -684,6 +759,69 @@ mod tests {
                         * (coefficient[1] + offset * (coefficient[2] + offset * coefficient[3]));
                 assert!(value.re >= y[index].re - 1.0e-12);
                 assert!(value.re <= y[index + 1].re + 1.0e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn n2_evaluator_matches_complex_reference_bit_for_bit() {
+        const CASE_JSON: &[u8] =
+            include_bytes!("../../../../examples/cases/bellhop/field-g/field-g.json");
+
+        for attenuation in [0.0, 0.25] {
+            let loaded = crate::json::load_case_document(CASE_JSON).unwrap();
+            let mut definition = loaded.value.into_definition();
+            definition.environment.top_options.interpolation =
+                crate::model::SspInterpolation::N2Linear;
+            let mut p0 = definition.environment.sound_speed.points[0].clone();
+            let mut p1 = definition.environment.sound_speed.points[1].clone();
+            p0.depth_m = 0.0;
+            p0.compressional_speed_mps = 1500.0;
+            p0.density_g_cm3 = 1.0;
+            p0.compressional_attenuation = attenuation;
+            p1.depth_m = 100.0;
+            p1.compressional_speed_mps = 1560.0;
+            p1.density_g_cm3 = 1.1;
+            p1.compressional_attenuation = attenuation;
+            definition.environment.sound_speed.top_depth_m = 0.0;
+            definition.environment.sound_speed.bottom_depth_m = 100.0;
+            definition.environment.sound_speed.points = vec![p0.clone(), p1.clone()];
+            definition.environment.positions.source_depths_m = vec![25.0];
+            definition.environment.positions.receiver_depths_m = vec![50.0];
+
+            let case = crate::Case::from_definition(definition).unwrap().value;
+            let model = super::SoundSpeedModel::new(&case).unwrap();
+            let c0 = super::complex_speed(&case.environment, &p0);
+            let c1 = super::complex_speed(&case.environment, &p1);
+            let n2_0 = Complex64::new(1.0, 0.0) / (c0 * c0);
+            let n2_1 = Complex64::new(1.0, 0.0) / (c1 * c1);
+            let n2_slope = (n2_1 - n2_0) / (p1.depth_m - p0.depth_m);
+
+            for depth in [0.0, 12.5, 50.0, 87.25, 100.0] {
+                let mut seg_direct = super::SegmentState::default();
+                let mut seg_dispatch = super::SegmentState::default();
+                let direct = model.evaluate_n2_linear([0.0, depth], &mut seg_direct);
+                let dispatched = model.evaluate([0.0, depth], &mut seg_dispatch).unwrap();
+                let fraction = (depth - p0.depth_m) / (p1.depth_m - p0.depth_m);
+                let n2 = (1.0 - fraction) * n2_0 + fraction * n2_1;
+                let ref_speed = Complex64::new(1.0, 0.0) / n2.sqrt();
+                let ref_grad_z = -0.5 * ref_speed.re.powi(3) * n2_slope.re;
+                let ref_c_zz = 3.0 * ref_grad_z * ref_grad_z / ref_speed.re;
+                let ref_density = (1.0 - fraction) * p0.density_g_cm3 + fraction * p1.density_g_cm3;
+
+                assert_eq!(direct.speed_mps.to_bits(), ref_speed.re.to_bits());
+                assert_eq!(direct.imaginary_speed_mps.to_bits(), ref_speed.im.to_bits());
+                assert_eq!(direct.gradient[1].to_bits(), ref_grad_z.to_bits());
+                assert_eq!(direct.c_zz.to_bits(), ref_c_zz.to_bits());
+                assert_eq!(dispatched.speed_mps.to_bits(), direct.speed_mps.to_bits());
+                assert_eq!(
+                    dispatched.imaginary_speed_mps.to_bits(),
+                    direct.imaginary_speed_mps.to_bits()
+                );
+                assert_eq!(
+                    model.density_at(depth, seg_direct.depth).to_bits(),
+                    ref_density.to_bits()
+                );
             }
         }
     }
