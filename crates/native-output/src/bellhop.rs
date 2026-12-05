@@ -198,9 +198,12 @@ fn arrivals(
                     return Err(io::Error::other("non-finite native arrival"));
                 }
                 if binary {
-                    let mut record: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    record.extend((arrival.top_bounces as f32).to_le_bytes());
-                    record.extend((arrival.bottom_bounces as f32).to_le_bytes());
+                    let mut record = [0_u8; 32];
+                    for (slot, value) in values.iter().enumerate() {
+                        record[slot * 4..(slot + 1) * 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                    record[24..28].copy_from_slice(&(arrival.top_bounces as f32).to_le_bytes());
+                    record[28..32].copy_from_slice(&(arrival.bottom_bounces as f32).to_le_bytes());
                     sequential(&mut file, &record)?;
                 } else {
                     for value in values {

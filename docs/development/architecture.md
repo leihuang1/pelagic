@@ -137,20 +137,25 @@ budget. `threads()` includes currently lendable capacity. Order-dependent work
 stays on the calling thread:
 
 - **BELLHOP** traces rays in parallel. Each ray's influence is
-  recorded as `Effects`: single-precision field contributions, arrival
-  candidates or eigenray hits. The calling thread applies each ray in
+  recorded as `Effects`: run-length-encoded single-precision field contributions,
+  arrival candidates or eigenray hits. The calling thread applies each ray in
   launch order. Pressure sums, arrival merging, resource limits and error
   precedence are therefore those of one thread. With one thread, each ray is
   applied as it is evaluated, as before. Otherwise the workers stay up for the
   whole source depth and keep evaluating while the calling thread applies, which
   it does whenever the next ray is ready, evaluating a ray itself otherwise. No
-  ray starts 4 rays per thread or more ahead of the next to apply, or while the
-  rays waiting to be applied hold 256 MiB of records or more. A worker gives up a ray
-  whose records reach 32 MiB; the calling thread then applies that ray, and
-  every later one, as it evaluates it, so memory stays bounded on any grid. A
-  ray beyond the ray-point limit is rejected before its influence is
-  evaluated. Applied effect buffers are reused, because some allocators keep a
-  freshly grown buffer per ray.
+  ray starts more than 4 rays per effective worker ahead of the next to apply
+  for dense field runs (or 16 rays per effective worker for sparse runs:
+  arrivals, eigenrays and trajectories), or while the evaluated rays waiting to
+  be applied hold 256 MiB of logical recorded bytes or more. That 256 MiB
+  threshold bounds pending replay records rather than total process RSS (which
+  also includes output grids, in-flight rays up to one per worker, and
+  capacity-capped recycled/scratch buffers). A worker gives up a ray whose
+  records reach 32 MiB; the calling thread then applies that ray, and every
+  later one, as it evaluates it, so memory stays bounded on any grid. A ray
+  beyond the ray-point limit is rejected before its influence is evaluated.
+  Applied effect and ray-state buffers below the per-slot capacity cap are
+  reused, because some allocators keep a freshly grown buffer per ray.
 - **Fluid KRAKEN** shares Sturm-count bisections to isolate roots on meshes one
   and two. One count pass covers the first three levels' split points (five
   levels in 32 lanes for large solves with more than four owned threads), and
