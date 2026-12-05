@@ -7,6 +7,20 @@ in the [interface contract](docs/development/interface-contract.md).
 
 ## Unreleased
 
+- **Faster BELLHOP ray tracing, parallel replay and Cartesian coherent fields.**
+  BELLHOP now keeps density evaluation off the hot SSP step path, specializes
+  ray stepping by SSP kind, precomputes `N2Linear` tables, reuses per-thread
+  ray-state and recycled effect buffers under bounded per-slot caps, replaces
+  broadcast condvar wakeups with targeted main/worker notifications, and
+  compacts recorded field contributions into contiguous run-length slices for
+  auto-vectorized replay. Coherent lossless Cartesian geometric-beam runs on
+  uniform receiver depth grids (at least 12 depths) also use a complex phase
+  recurrence with interval-certified `f32` rounding, outlined exact fallback,
+  adaptive bailout, and ray-entry routing. Solver-only timings (indicative,
+  default release build, Apple M4 Pro, 1–14 threads): `munk-tl` runs 1.47–1.52
+  times faster, `bh-tl-big` 1.43–1.48, `seamount` 1.33–1.38, `bh-arr-big`
+  1.11–1.31, and `bottom-transition` 1.03–1.16. Results, diagnostics and native
+  outputs are bit-for-bit unchanged across thread counts.
 - **Leaner KRAKEN mode-shape scratch.** Shape workers now compute diagonals on
   the fly in depth order for both single- and multi-layer fluid, reconstruct the
   second superdiagonal from pivot bits, and allocate retry storage only when
