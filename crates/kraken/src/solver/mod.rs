@@ -38,14 +38,96 @@ const FIELD_RANGE_LANES: usize = 16;
 // Fewer ranges than half a lane group would mostly sum padding.
 const MIN_LANE_RANGES: usize = FIELD_RANGE_LANES / 2;
 
+#[derive(Clone, Copy)]
 struct RangePhaseLanes<T = f32, const LANES: usize = FIELD_RANGE_LANES> {
     re: [T; LANES],
     im: [T; LANES],
 }
 
 enum FieldPhases {
-    Scalar(Vec<Vec<Complex32>>),
-    RangeLanes(Vec<Vec<RangePhaseLanes>>),
+    Scalar(Vec<Complex32>),
+    RangeLanes(Vec<RangePhaseLanes>),
+}
+
+#[derive(Clone, Copy)]
+enum ShapeBracket {
+    Single,
+    Extrapolate { index: usize, weight: f32 },
+    Interior { index: usize, weight: f64 },
+}
+
+impl ShapeBracket {
+    #[allow(clippy::cast_possible_truncation)]
+    fn new(depths: &[f64], depth: f64) -> Self {
+        if depths.len() == 1 {
+            return Self::Single;
+        }
+        if depth < depths[0] || depth > depths[depths.len() - 1] {
+            let index = if depth < depths[0] {
+                0
+            } else {
+                depths.len() - 2
+            };
+            // ReadModes/Weight_sngl extrapolates complex32 samples, including at the
+            // surface; do not insert a synthetic zero or clamp to the first sample.
+            let weight = (depth as f32 - depths[index] as f32)
+                / (depths[index + 1] as f32 - depths[index] as f32);
+            return Self::Extrapolate { index, weight };
+        }
+        let index = depths.partition_point(|sample| *sample < depth).max(1);
+        let weight = (depth - depths[index - 1]) / (depths[index] - depths[index - 1]);
+        Self::Interior { index, weight }
+    }
+
+    #[inline]
+    fn sample(self, values: &[Complex64]) -> Complex64 {
+        match self {
+            Self::Single => values[0],
+            Self::Extrapolate { index, weight } => double(
+                single(values[index])
+                    + weight * (single(values[index + 1]) - single(values[index])),
+            ),
+            Self::Interior { index, weight } => {
+                values[index - 1] + (values[index] - values[index - 1]) * weight
+            }
+        }
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+fn sum_range_lanes_coherent(
+    offset_shapes: &[Complex32],
+    phases: &[RangePhaseLanes],
+) -> ([f32; FIELD_RANGE_LANES], [f32; FIELD_RANGE_LANES]) {
+    let mut re = [0.0_f32; FIELD_RANGE_LANES];
+    let mut im = [0.0_f32; FIELD_RANGE_LANES];
+    for (offset_shape, phase) in offset_shapes.iter().zip(phases) {
+        // Padded lanes are discarded; live lanes keep their modal order.
+        for lane in 0..FIELD_RANGE_LANES {
+            let contribution = offset_shape * Complex32::new(phase.re[lane], phase.im[lane]);
+            re[lane] += contribution.re;
+            im[lane] += contribution.im;
+        }
+    }
+    (re, im)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn sum_range_lanes_incoherent(
+    offset_shapes: &[Complex32],
+    phases: &[RangePhaseLanes],
+) -> ([f32; FIELD_RANGE_LANES], [f32; FIELD_RANGE_LANES]) {
+    let mut re = [0.0_f32; FIELD_RANGE_LANES];
+    let mut im = [0.0_f32; FIELD_RANGE_LANES];
+    for (offset_shape, phase) in offset_shapes.iter().zip(phases) {
+        for lane in 0..FIELD_RANGE_LANES {
+            let contribution = offset_shape * Complex32::new(phase.re[lane], phase.im[lane]);
+            let squared = contribution * contribution;
+            re[lane] += squared.re;
+            im[lane] += squared.im;
+        }
+    }
+    (re, im)
 }
 
 pub(super) fn solve_with_limit(
@@ -144,16 +226,21 @@ fn tabulate_field_query(
             (k, double(ik))
         })
         .collect();
+    let all_ik_finite = wavenumbers
+        .iter()
+        .all(|&(_, ik)| ik.re.is_finite() && ik.im.is_finite());
+    let receiver_brackets: Vec<_> = case
+        .receiver_depths_m
+        .iter()
+        .map(|&depth| ShapeBracket::new(&mode_set.sampled_depths_m, depth))
+        .collect();
     let amplitudes_at = |source_index: usize, source_depth: f64| -> Vec<Complex32> {
+        let bracket = ShapeBracket::new(&mode_set.sampled_depths_m, source_depth);
         modes
             .iter()
             .zip(&wavenumbers)
             .map(|(mode, &(k, _))| {
-                let shape = sample_shape(
-                    &mode_set.sampled_depths_m,
-                    &mode.eigenfunction,
-                    source_depth,
-                );
+                let shape = bracket.sample(&mode.eigenfunction);
                 // Pinned FIELD applies its one source-pattern table only to the
                 // first source-depth block.
                 let source_shape = if source_index == 0 && !case.source_pattern.is_empty() {
@@ -177,6 +264,7 @@ fn tabulate_field_query(
     };
     let receiver_count = case.receiver_depths_m.len();
     let range_count = receiver_ranges_m.len();
+    let point_source = case.source_geometry == SourceGeometry::Point;
     let range_capacity = table_values / mode_count.max(1);
     let range_lanes = range_count >= MIN_LANE_RANGES && range_capacity >= FIELD_RANGE_LANES;
     // Round capacity, not the range count, so padding never exceeds the table budget.
@@ -187,43 +275,63 @@ fn tabulate_field_query(
     }
     .clamp(1, range_count.max(1));
     let source_batch = range_capacity.max(1);
+    let tile_len = (4096 / mode_count.max(1)).clamp(1, 8);
     let mut pressure = vec![Complex64::new(0.0, 0.0); sample_count];
     for (block_index, ranges) in receiver_ranges_m.chunks(block_len).enumerate() {
         let phases = if range_lanes && ranges.len() >= MIN_LANE_RANGES {
-            FieldPhases::RangeLanes(crate::parallelism::map(
-                ranges.len().div_ceil(FIELD_RANGE_LANES),
-                ranges.len().saturating_mul(mode_count),
-                |index| {
-                    let first = index * FIELD_RANGE_LANES;
-                    let lane_ranges = &ranges[first..ranges.len().min(first + FIELD_RANGE_LANES)];
-                    wavenumbers
-                        .iter()
-                        .map(|&(_, ik)| {
-                            let mut phases = RangePhaseLanes {
-                                re: [0.0; FIELD_RANGE_LANES],
-                                im: [0.0; FIELD_RANGE_LANES],
-                            };
+            let group_count = ranges.len().div_ceil(FIELD_RANGE_LANES);
+            let mut flat = vec![
+                RangePhaseLanes {
+                    re: [0.0; FIELD_RANGE_LANES],
+                    im: [0.0; FIELD_RANGE_LANES],
+                };
+                group_count * mode_count
+            ];
+            if mode_count > 0 {
+                let _ = crate::parallelism::try_for_each(
+                    flat.chunks_mut(mode_count).enumerate(),
+                    ranges.len().saturating_mul(mode_count),
+                    |(index, slot)| -> Result<(), ()> {
+                        let first = index * FIELD_RANGE_LANES;
+                        let lane_ranges =
+                            &ranges[first..ranges.len().min(first + FIELD_RANGE_LANES)];
+                        for (dst, &(_, ik)) in slot.iter_mut().zip(&wavenumbers) {
                             for (lane, &range) in lane_ranges.iter().enumerate() {
                                 let phase = single((ik * range).exp());
-                                phases.re[lane] = phase.re;
-                                phases.im[lane] = phase.im;
+                                dst.re[lane] = phase.re;
+                                dst.im[lane] = phase.im;
                             }
-                            phases
-                        })
-                        .collect()
-                },
-            ))
+                        }
+                        Ok(())
+                    },
+                );
+            }
+            FieldPhases::RangeLanes(flat)
         } else {
-            FieldPhases::Scalar(crate::parallelism::map(
-                ranges.len(),
-                ranges.len().saturating_mul(mode_count),
-                |index| {
-                    wavenumbers
-                        .iter()
-                        .map(|&(_, ik)| single((ik * ranges[index]).exp()))
-                        .collect()
-                },
-            ))
+            let mut flat = vec![Complex32::new(0.0, 0.0); ranges.len() * mode_count];
+            if mode_count > 0 {
+                let _ = crate::parallelism::try_for_each(
+                    flat.chunks_mut(mode_count).enumerate(),
+                    ranges.len().saturating_mul(mode_count),
+                    |(index, slot)| -> Result<(), ()> {
+                        let range = ranges[index];
+                        for (dst, &(_, ik)) in slot.iter_mut().zip(&wavenumbers) {
+                            *dst = single((ik * range).exp());
+                        }
+                        Ok(())
+                    },
+                );
+            }
+            FieldPhases::Scalar(flat)
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let range_spreading: Vec<f32> = if point_source {
+            ranges
+                .iter()
+                .map(|&r| if r > 0.0 { r.sqrt() as f32 } else { 0.0 })
+                .collect()
+        } else {
+            Vec::new()
         };
         let start = block_index * block_len;
         for (batch_index, sources) in case.source_depths_m.chunks(source_batch).enumerate() {
@@ -234,99 +342,174 @@ fn tabulate_field_query(
                 .map(|(offset, &source_depth)| amplitudes_at(first_source + offset, source_depth))
                 .collect();
             let row_count = sources.len() * receiver_count;
-            let estimated_work = row_count
-                .saturating_mul(mode_count.max(1))
-                .saturating_mul(ranges.len() + 1);
-            let rows = crate::parallelism::map(row_count, estimated_work, |row| {
-                crate::cancellation::check()?;
-                let receiver_index = row % receiver_count;
-                let receiver_depth = case.receiver_depths_m[receiver_index];
-                let receiver_offset = receiver_offsets_m[receiver_index];
-                let offset_shapes: Vec<_> = modes
-                    .iter()
-                    .zip(&amplitudes[row / receiver_count])
-                    .zip(&wavenumbers)
-                    .map(|((mode, amplitude), &(_, ik))| {
-                        let receiver_shape = sample_shape(
-                            &mode_set.sampled_depths_m,
-                            &mode.eigenfunction,
-                            receiver_depth,
-                        );
-                        single(
-                            double(amplitude * single(receiver_shape))
-                                * (ik * receiver_offset).exp(),
-                        )
-                    })
-                    .collect();
-                let finish = |mut value: Complex32, range: f64| {
-                    if incoherent {
-                        value = value.sqrt();
+            let first_row = first_source * receiver_count;
+            let batch_pressure =
+                &mut pressure[first_row * range_count..(first_row + row_count) * range_count];
+            let eval_tile = |scratch: &mut Vec<Complex32>,
+                             tile_start: usize,
+                             tile_rows: usize,
+                             tile_out: &mut [Complex64]|
+             -> Result<(), DiagnosticReport> {
+                scratch.clear();
+                scratch.reserve(tile_rows.saturating_mul(mode_count));
+                for local_row in 0..tile_rows {
+                    crate::cancellation::check()?;
+                    let row = tile_start + local_row;
+                    let receiver_index = row % receiver_count;
+                    let bracket = receiver_brackets[receiver_index];
+                    let receiver_offset = receiver_offsets_m[receiver_index];
+                    let source_amp = &amplitudes[row / receiver_count];
+                    if receiver_offset == 0.0 && all_ik_finite {
+                        for ((mode, &amplitude), &(_, ik)) in
+                            modes.iter().zip(source_amp).zip(&wavenumbers)
+                        {
+                            let receiver_shape = bracket.sample(&mode.eigenfunction);
+                            let product = amplitude * single(receiver_shape);
+                            scratch
+                                .push(single(double(product) * Complex64::new(1.0, ik.im * 0.0)));
+                        }
+                    } else {
+                        for ((mode, &amplitude), &(_, ik)) in
+                            modes.iter().zip(source_amp).zip(&wavenumbers)
+                        {
+                            let receiver_shape = bracket.sample(&mode.eigenfunction);
+                            scratch.push(single(
+                                double(amplitude * single(receiver_shape))
+                                    * (ik * receiver_offset).exp(),
+                            ));
+                        }
                     }
-                    if case.source_geometry == SourceGeometry::Point
-                        && range + receiver_offset > 0.0
-                    {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let spreading = (range + receiver_offset).sqrt() as f32;
-                        value /= spreading;
-                    }
-                    if !value.re.is_finite() || !value.im.is_finite() {
-                        return Err(error(
-                            "KR0302",
-                            "field pressure is not finite",
-                            "field_grid",
-                        ));
-                    }
-                    Ok(double(value))
-                };
-                match &phases {
-                    FieldPhases::Scalar(phases) => ranges
-                        .iter()
-                        .zip(phases)
-                        .map(|(&range, phases)| {
-                            let mut value = Complex32::new(0.0, 0.0);
-                            for (offset_shape, phase) in offset_shapes.iter().zip(phases) {
-                                let contribution = offset_shape * phase;
-                                value += if incoherent {
-                                    contribution * contribution
-                                } else {
-                                    contribution
-                                };
+                }
+                let finish =
+                    |mut value: Complex32, range_idx: usize, range: f64, receiver_offset: f64| {
+                        if incoherent {
+                            value = value.sqrt();
+                        }
+                        if point_source {
+                            if receiver_offset == 0.0 {
+                                if range > 0.0 {
+                                    value /= range_spreading[range_idx];
+                                }
+                            } else if range + receiver_offset > 0.0 {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let spreading = (range + receiver_offset).sqrt() as f32;
+                                value /= spreading;
                             }
-                            finish(value, range)
-                        })
-                        .collect::<Result<Vec<_>, _>>(),
-                    FieldPhases::RangeLanes(phases) => {
-                        let mut values = Vec::with_capacity(ranges.len());
-                        for (lane_ranges, phases) in ranges.chunks(FIELD_RANGE_LANES).zip(phases) {
-                            let mut re = [0.0; FIELD_RANGE_LANES];
-                            let mut im = [0.0; FIELD_RANGE_LANES];
-                            for (offset_shape, phase) in offset_shapes.iter().zip(phases) {
-                                // Padded lanes are discarded; live lanes keep their modal order.
-                                #[allow(clippy::needless_range_loop)]
-                                for lane in 0..FIELD_RANGE_LANES {
-                                    let contribution = offset_shape
-                                        * Complex32::new(phase.re[lane], phase.im[lane]);
-                                    let contribution = if incoherent {
+                        }
+                        if !value.re.is_finite() || !value.im.is_finite() {
+                            return Err(error(
+                                "KR0302",
+                                "field pressure is not finite",
+                                "field_grid",
+                            ));
+                        }
+                        Ok(double(value))
+                    };
+                match &phases {
+                    FieldPhases::Scalar(phases) => {
+                        for local_row in 0..tile_rows {
+                            let row = tile_start + local_row;
+                            let receiver_offset = receiver_offsets_m[row % receiver_count];
+                            let offset_shapes =
+                                &scratch[local_row * mode_count..(local_row + 1) * mode_count];
+                            let dst =
+                                &mut tile_out[local_row * range_count + start..][..ranges.len()];
+                            for (range_idx, (&range, out)) in
+                                ranges.iter().zip(dst.iter_mut()).enumerate()
+                            {
+                                let phase_slice =
+                                    &phases[range_idx * mode_count..(range_idx + 1) * mode_count];
+                                let mut value = Complex32::new(0.0, 0.0);
+                                for (offset_shape, phase) in offset_shapes.iter().zip(phase_slice) {
+                                    let contribution = offset_shape * phase;
+                                    value += if incoherent {
                                         contribution * contribution
                                     } else {
                                         contribution
                                     };
-                                    re[lane] += contribution.re;
-                                    im[lane] += contribution.im;
                                 }
-                            }
-                            for (lane, &range) in lane_ranges.iter().enumerate() {
-                                values.push(finish(Complex32::new(re[lane], im[lane]), range)?);
+                                *out = finish(value, range_idx, range, receiver_offset)?;
                             }
                         }
-                        Ok(values)
+                    }
+                    FieldPhases::RangeLanes(phases) => {
+                        for (group_idx, lane_ranges) in ranges.chunks(FIELD_RANGE_LANES).enumerate()
+                        {
+                            let phase_slice =
+                                &phases[group_idx * mode_count..(group_idx + 1) * mode_count];
+                            let col_base = group_idx * FIELD_RANGE_LANES;
+                            for local_row in 0..tile_rows {
+                                let row = tile_start + local_row;
+                                let receiver_offset = receiver_offsets_m[row % receiver_count];
+                                let offset_shapes =
+                                    &scratch[local_row * mode_count..(local_row + 1) * mode_count];
+                                let (re, im) = if incoherent {
+                                    sum_range_lanes_incoherent(offset_shapes, phase_slice)
+                                } else {
+                                    sum_range_lanes_coherent(offset_shapes, phase_slice)
+                                };
+                                let dst = &mut tile_out
+                                    [local_row * range_count + start + col_base..]
+                                    [..lane_ranges.len()];
+                                for (lane, (&range, out)) in
+                                    lane_ranges.iter().zip(dst.iter_mut()).enumerate()
+                                {
+                                    *out = finish(
+                                        Complex32::new(re[lane], im[lane]),
+                                        col_base + lane,
+                                        range,
+                                        receiver_offset,
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 }
-            });
-            let first_row = first_source * receiver_count;
-            for (row, values) in rows.into_iter().enumerate() {
-                pressure[(first_row + row) * range_count + start..][..ranges.len()]
-                    .copy_from_slice(&values?);
+                Ok(())
+            };
+            let run_chunk =
+                |scratch: &mut Vec<Complex32>, chunk_start: usize, chunk_out: &mut [Complex64]| {
+                    let chunk_rows = chunk_out.len() / range_count.max(1);
+                    let mut offset = 0;
+                    while offset < chunk_rows {
+                        let count = tile_len.min(chunk_rows - offset);
+                        eval_tile(
+                            scratch,
+                            chunk_start + offset,
+                            count,
+                            &mut chunk_out[offset * range_count..(offset + count) * range_count],
+                        )?;
+                        offset += count;
+                    }
+                    Ok(())
+                };
+            let threads = crate::parallelism::threads();
+            if threads == 1 || range_count == 0 {
+                let mut scratch = Vec::new();
+                if range_count == 0 {
+                    for _ in 0..row_count {
+                        crate::cancellation::check()?;
+                    }
+                } else {
+                    run_chunk(&mut scratch, 0, batch_pressure)?;
+                }
+            } else {
+                let row_work = mode_count.max(1).saturating_mul(ranges.len() + 1);
+                let min_group = (crate::parallelism::INLINE_WORK / row_work.max(1)).max(1);
+                let target_group = row_count
+                    .div_ceil(threads.saturating_mul(4))
+                    .clamp(1, tile_len);
+                let group = min_group.max(target_group);
+                let chunks = batch_pressure
+                    .chunks_mut(group.saturating_mul(range_count))
+                    .enumerate()
+                    .map(|(chunk_idx, out)| (chunk_idx * group, out));
+                crate::parallelism::try_for_each_init(
+                    chunks,
+                    row_count.saturating_mul(row_work),
+                    Vec::new,
+                    |scratch, (chunk_start, chunk_out)| run_chunk(scratch, chunk_start, chunk_out),
+                )?;
             }
         }
     }
@@ -364,25 +547,9 @@ pub(crate) fn single(value: Complex64) -> Complex32 {
     Complex32::new(value.re as f32, value.im as f32)
 }
 
+#[cfg(test)]
 fn sample_shape(depths: &[f64], values: &[Complex64], depth: f64) -> Complex64 {
-    if depths.len() == 1 {
-        return values[0];
-    }
-    if depth < depths[0] || depth > depths[depths.len() - 1] {
-        let i = if depth < depths[0] {
-            0
-        } else {
-            depths.len() - 2
-        };
-        // ReadModes/Weight_sngl extrapolates complex32 samples, including at the
-        // surface; do not insert a synthetic zero or clamp to the first sample.
-        #[allow(clippy::cast_possible_truncation)]
-        let weight = (depth as f32 - depths[i] as f32) / (depths[i + 1] as f32 - depths[i] as f32);
-        return double(single(values[i]) + weight * (single(values[i + 1]) - single(values[i])));
-    }
-    let index = depths.partition_point(|sample| *sample < depth).max(1);
-    let weight = (depth - depths[index - 1]) / (depths[index] - depths[index - 1]);
-    values[index - 1] + (values[index] - values[index - 1]) * weight
+    ShapeBracket::new(depths, depth).sample(values)
 }
 
 pub(super) fn error(
@@ -652,6 +819,50 @@ mod field_range_lane_tests {
                 report.diagnostics()[0].message,
                 "field pressure is not finite"
             );
+        }
+    }
+
+    #[test]
+    fn tabulate_field_tiled_zero_offset_and_subnormal_range_match_scalar() {
+        let (base, modes) = field_case(35);
+        let mut input = base.into_definition();
+        input.source_geometry = SourceGeometry::Point;
+        input.receiver_depths_m = (0..25).map(|i| f64::from(i) * 4.0).collect();
+        input.receiver_depths_m[24] = 100.0;
+        input.receiver_offsets_m = vec![0.0; 25];
+        input.receiver_offsets_m[7] = -12.5;
+        input.receiver_offsets_m[19] = 30.0;
+        let case = Case::from_definition(input.clone()).unwrap();
+        let expected = tabulate_field(&case, &modes, 1).unwrap();
+        for threads in [1, 4] {
+            let actual = crate::parallelism::with_threads(
+                std::num::NonZeroUsize::new(threads).unwrap(),
+                || tabulate_field(&case, &modes, PHASE_TABLE_VALUES).unwrap(),
+            );
+            assert_eq!(pressure_bytes(&actual), pressure_bytes(&expected));
+        }
+
+        // Zero modes still fills exact zeros across tiled depths.
+        let mut empty_modes = modes.clone();
+        empty_modes.modes.clear();
+        let expected_empty = tabulate_field(&case, &empty_modes, 1).unwrap();
+        let actual_empty =
+            crate::parallelism::with_threads(std::num::NonZeroUsize::new(4).unwrap(), || {
+                tabulate_field(&case, &empty_modes, PHASE_TABLE_VALUES).unwrap()
+            });
+        assert_eq!(
+            pressure_bytes(&actual_empty),
+            pressure_bytes(&expected_empty)
+        );
+
+        // Positive range whose f32 sqrt underflows to 0 still divides and reports KR0302.
+        let mut tiny_input = input;
+        tiny_input.receiver_ranges_m = (1..=17).map(|i| f64::from(i) * 1e-100).collect();
+        tiny_input.receiver_offsets_m = vec![0.0; 25];
+        let tiny_case = Case::from_definition(tiny_input).unwrap();
+        for table_values in [1, PHASE_TABLE_VALUES] {
+            let report = tabulate_field(&tiny_case, &modes, table_values).unwrap_err();
+            assert_eq!(report.diagnostics()[0].code, "KR0302");
         }
     }
 }

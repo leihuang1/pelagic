@@ -168,14 +168,24 @@ pub(crate) fn try_for_each<T: Send, E: Send>(
     estimated_work: usize,
     work: impl Fn(T) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
+    try_for_each_init(items, estimated_work, || (), |(), item| work(item))
+}
+
+/// Like `try_for_each`, with per-worker scratch reused across items.
+pub(crate) fn try_for_each_init<T: Send, E: Send, S>(
+    items: impl IntoIterator<Item = T>,
+    estimated_work: usize,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, T) -> Result<(), E> + Sync,
+) -> Result<(), E> {
     let items: Vec<_> = items
         .into_iter()
         .map(|item| Mutex::new(Some(item)))
         .collect();
-    map(items.len(), estimated_work, |index| {
+    map_init(items.len(), estimated_work, init, |scratch, index| {
         // Each item is taken once; no lock is held while its work runs.
         let item = items[index].lock().unwrap().take().unwrap();
-        work(item)
+        work(scratch, item)
     })
     .into_iter()
     .collect()

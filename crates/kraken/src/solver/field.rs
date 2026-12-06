@@ -373,10 +373,65 @@ fn interpolate(left: Complex32, right: Complex32, w: f64) -> Complex32 {
     single(double(left) + w * double(right - left))
 }
 
-/// Fill a block of `len` ranges from `start` directly in the result, with one
-/// ordered map over receiver depths, grouping short rows to amortize bookkeeping.
-/// Each row samples its depth once per profile, then evaluates every range of the
-/// block. Callers discard pressure on error.
+// Receiver depths tiled together against each L1-resident range group.
+const MAX_DEPTH_TILE: usize = 16;
+// Target sampled modes per tile (2048 values ≈ 16–32 KiB for base+slope or shapes).
+const TILE_MODAL_VALUES: usize = 2048;
+
+fn depth_tile_len(mode_count: usize) -> usize {
+    (TILE_MODAL_VALUES / mode_count.max(1)).clamp(1, MAX_DEPTH_TILE)
+}
+
+/// Fill a block of `len` ranges from `start` directly in the result, tiling
+/// receiver depths in each worker so range-group tables stay warm in L1 while
+/// keeping worker scratch off the heap between tiles. Callers discard pressure
+/// on error.
+fn fill_row_tiles<S>(
+    pressure: &mut [Complex64],
+    depths: &[f64],
+    range_count: usize,
+    (start, len): (usize, usize),
+    mode_count: usize,
+    init: impl Fn() -> S + Sync,
+    tile: impl Fn(&mut S, &[f64], &mut [Complex64]) -> Result<(), DiagnosticReport> + Sync,
+) -> Result<(), DiagnosticReport> {
+    debug_assert_eq!(pressure.len(), depths.len() * range_count);
+    debug_assert!(start + len <= range_count);
+    let tile_len = depth_tile_len(mode_count);
+    let run_chunk = |scratch: &mut S, depths: &[f64], output: &mut [Complex64]| {
+        for (depths, output) in depths
+            .chunks(tile_len)
+            .zip(output.chunks_mut(tile_len.saturating_mul(range_count)))
+        {
+            tile(scratch, depths, output)?;
+        }
+        Ok(())
+    };
+    let threads = crate::parallelism::threads();
+    if threads == 1 {
+        let mut scratch = init();
+        return run_chunk(&mut scratch, depths, pressure);
+    }
+    // Two profile samples and one modal sum at every range.
+    let row_work = len.saturating_mul(mode_count.max(1)).saturating_mul(3);
+    let min_group = (crate::parallelism::INLINE_WORK / row_work.max(1)).max(1);
+    let target_group = depths
+        .len()
+        .div_ceil(threads.saturating_mul(4))
+        .clamp(1, tile_len);
+    let group = min_group.max(target_group);
+    let groups = depths
+        .chunks(group)
+        .zip(pressure.chunks_mut(group.saturating_mul(range_count)));
+    crate::parallelism::try_for_each_init(
+        groups,
+        depths.len().saturating_mul(row_work),
+        init,
+        |scratch, (depths, output)| run_chunk(scratch, depths, output),
+    )
+}
+
+#[cfg(test)]
 fn fill_rows(
     pressure: &mut [Complex64],
     depths: &[f64],
@@ -481,6 +536,13 @@ impl<T: Copy + Default, const LANES: usize> RangeValues<T, LANES> {
         }
     }
 
+    fn mode_count(&self, group_len: usize) -> usize {
+        match self {
+            Self::Scalar(table) => table.len() / group_len.max(1),
+            Self::Lanes(table) => table.len(),
+        }
+    }
+
     fn push_range(&mut self, lane: usize, values: impl Iterator<Item = Complex<T>>) {
         match self {
             Self::Scalar(table) => table.extend(values),
@@ -490,6 +552,28 @@ impl<T: Copy + Default, const LANES: usize> RangeValues<T, LANES> {
                     mode.im[lane] = value.im;
                 }
             }
+        }
+    }
+}
+
+impl<const LANES: usize> RangeValues<f64, LANES> {
+    fn all_finite(&self) -> bool {
+        match self {
+            Self::Scalar(table) => table.iter().all(|v| v.re.is_finite() && v.im.is_finite()),
+            Self::Lanes(table) => table.iter().all(|lane| {
+                lane.re.iter().all(|v| v.is_finite()) && lane.im.iter().all(|v| v.is_finite())
+            }),
+        }
+    }
+}
+
+impl<const LANES: usize> RangeValues<f32, LANES> {
+    fn all_finite(&self) -> bool {
+        match self {
+            Self::Scalar(table) => table.iter().all(|v| v.re.is_finite() && v.im.is_finite()),
+            Self::Lanes(table) => table.iter().all(|lane| {
+                lane.re.iter().all(|v| v.is_finite()) && lane.im.iter().all(|v| v.is_finite())
+            }),
         }
     }
 }
@@ -540,6 +624,94 @@ impl AdiabaticRange {
 struct AdiabaticGroup {
     weights: [f64; ADIABATIC_RANGE_LANES],
     factors: RangeValues<f64, ADIABATIC_RANGE_LANES>,
+    all_finite: bool,
+}
+
+#[derive(Default)]
+struct AdiabaticTileScratch {
+    base_re: Vec<f64>,
+    slope_re: Vec<f64>,
+    base_complex: Vec<Complex64>,
+    slope_complex: Vec<Complex64>,
+    row_real: Vec<bool>,
+}
+
+/// Real-eigenfunction fast path: when `base`, `slope`, `weights`, and `table`
+/// are finite with zero imaginary eigenfunction parts, `Complex64(s, +0.0) * term`
+/// has the exact same IEEE-754 sum bits as `s * term.re`, `s * term.im` because
+/// coherent accumulators start at `+0.0` (so never become `-0.0`) and incoherent
+/// squares discard zero signs.
+///
+/// Kept outlined and returning split `(re, im)` arrays so LLVM vectorizes across
+/// the `LANES` range dimension instead of pairing `(re[lane], im[lane])` scalarly.
+#[inline(never)]
+#[allow(clippy::needless_range_loop, clippy::cast_possible_truncation)]
+fn adiabatic_lanes_real<const LANES: usize>(
+    base: &[f64],
+    slope: &[f64],
+    weights: &[f64; LANES],
+    table: &[super::RangePhaseLanes<f64, LANES>],
+    incoherent: bool,
+) -> ([f32; LANES], [f32; LANES]) {
+    if incoherent {
+        // f64::sum starts at -0.0; sqrt(-0.0) == -0.0 when mode count is zero.
+        let mut re = [-0.0_f64; LANES];
+        for ((&base, &slope), term) in base.iter().zip(slope).zip(table) {
+            let mut interp = [0.0_f64; LANES];
+            for lane in 0..LANES {
+                interp[lane] = base + weights[lane] * slope;
+            }
+            let mut shape_f32 = [0.0_f32; LANES];
+            for lane in 0..LANES {
+                shape_f32[lane] = interp[lane] as f32;
+            }
+            let mut shape = [0.0_f64; LANES];
+            for lane in 0..LANES {
+                shape[lane] = f64::from(shape_f32[lane]);
+            }
+            let mut tr = [0.0_f64; LANES];
+            let mut ti = [0.0_f64; LANES];
+            for lane in 0..LANES {
+                tr[lane] = shape[lane] * term.re[lane];
+            }
+            for lane in 0..LANES {
+                ti[lane] = shape[lane] * term.im[lane];
+            }
+            for lane in 0..LANES {
+                re[lane] += tr[lane] * tr[lane] + ti[lane] * ti[lane];
+            }
+        }
+        return (
+            std::array::from_fn(|lane| re[lane].sqrt() as f32),
+            [0.0_f32; LANES],
+        );
+    }
+    let mut re = [0.0_f64; LANES];
+    let mut im = [0.0_f64; LANES];
+    for ((&base, &slope), term) in base.iter().zip(slope).zip(table) {
+        let mut interp = [0.0_f64; LANES];
+        for lane in 0..LANES {
+            interp[lane] = base + weights[lane] * slope;
+        }
+        let mut shape_f32 = [0.0_f32; LANES];
+        for lane in 0..LANES {
+            shape_f32[lane] = interp[lane] as f32;
+        }
+        let mut shape = [0.0_f64; LANES];
+        for lane in 0..LANES {
+            shape[lane] = f64::from(shape_f32[lane]);
+        }
+        for lane in 0..LANES {
+            re[lane] += shape[lane] * term.re[lane];
+        }
+        for lane in 0..LANES {
+            im[lane] += shape[lane] * term.im[lane];
+        }
+    }
+    (
+        std::array::from_fn(|lane| re[lane] as f32),
+        std::array::from_fn(|lane| im[lane] as f32),
+    )
 }
 
 fn adiabatic_lanes<const LANES: usize>(
@@ -573,7 +745,221 @@ fn adiabatic_lanes<const LANES: usize>(
     })
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn adiabatic_scalar_real(
+    base: &[f64],
+    slope: &[f64],
+    weights: &[f64; ADIABATIC_RANGE_LANES],
+    table: &[Complex64],
+    group_len: usize,
+    incoherent: bool,
+    output: &mut [Complex64],
+) {
+    let count = table.len() / group_len;
+    for (i, dst) in output.iter_mut().enumerate().take(group_len) {
+        let w = weights[i];
+        let terms = &table[i * count..(i + 1) * count];
+        if incoherent {
+            let mut sum = -0.0_f64;
+            for ((&base, &slope), term) in base.iter().zip(slope).zip(terms) {
+                let s = f64::from((base + w * slope) as f32);
+                let r = s * term.re;
+                let im = s * term.im;
+                sum += r * r + im * im;
+            }
+            *dst = Complex64::new(f64::from(sum.sqrt() as f32), 0.0);
+        } else {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for ((&base, &slope), term) in base.iter().zip(slope).zip(terms) {
+                let s = f64::from((base + w * slope) as f32);
+                re += s * term.re;
+                im += s * term.im;
+            }
+            *dst = double(single(Complex64::new(re, im)));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn adiabatic_tile(
+    scratch: &mut AdiabaticTileScratch,
+    groups: &[RangeGroup],
+    factors: &[AdiabaticGroup],
+    modes: &[ModeSet],
+    depths: &[f64],
+    range_count: usize,
+    incoherent: bool,
+    output: &mut [Complex64],
+) -> Result<(), DiagnosticReport> {
+    let tile_depths = depths.len();
+    let mut run_start = 0;
+    while run_start < groups.len() {
+        let segment = groups[run_start].segment;
+        let mut run_end = run_start + 1;
+        while run_end < groups.len() && groups[run_end].segment == segment {
+            run_end += 1;
+        }
+        let right = (segment + 1).min(modes.len() - 1);
+        let run_modes = groups[run_start..run_end]
+            .iter()
+            .zip(&factors[run_start..run_end])
+            .map(|(g, f)| f.factors.mode_count(g.len))
+            .max()
+            .unwrap_or(0)
+            .min(modes[segment].modes.len())
+            .min(modes[right].modes.len());
+        let left_modes = &modes[segment].modes[..run_modes];
+        let right_modes = &modes[right].modes[..run_modes];
+
+        scratch.base_re.clear();
+        scratch.slope_re.clear();
+        scratch.base_complex.clear();
+        scratch.slope_complex.clear();
+        scratch.row_real.clear();
+        scratch
+            .base_re
+            .reserve(tile_depths.saturating_mul(run_modes));
+        scratch
+            .slope_re
+            .reserve(tile_depths.saturating_mul(run_modes));
+        scratch.row_real.reserve(tile_depths);
+
+        let mut any_complex = false;
+        for &depth in depths {
+            crate::cancellation::check()?;
+            let left_at = bracket(&modes[segment], depth);
+            let right_at = bracket(&modes[right], depth);
+            let mut imag_bits = 0_u32;
+            let mut finite = true;
+            for (left, right) in left_modes.iter().zip(right_modes) {
+                let left = sample_at(left, left_at);
+                let right = sample_at(right, right_at);
+                imag_bits |= left.im.to_bits() | right.im.to_bits();
+                finite &= left.re.is_finite() && right.re.is_finite();
+                scratch.base_re.push(f64::from(left.re));
+                scratch.slope_re.push(f64::from(right.re - left.re));
+            }
+            let is_real = imag_bits == 0 && finite;
+            scratch.row_real.push(is_real);
+            any_complex |= !is_real;
+        }
+        if any_complex {
+            scratch
+                .base_complex
+                .reserve(tile_depths.saturating_mul(run_modes));
+            scratch
+                .slope_complex
+                .reserve(tile_depths.saturating_mul(run_modes));
+            for &depth in depths {
+                let left_at = bracket(&modes[segment], depth);
+                let right_at = bracket(&modes[right], depth);
+                for (left, right) in left_modes.iter().zip(right_modes) {
+                    let left = sample_at(left, left_at);
+                    let right = sample_at(right, right_at);
+                    scratch.base_complex.push(double(left));
+                    scratch.slope_complex.push(double(right - left));
+                }
+            }
+        }
+
+        for (group, group_factors) in groups[run_start..run_end]
+            .iter()
+            .zip(&factors[run_start..run_end])
+        {
+            match &group_factors.factors {
+                RangeValues::Lanes(table) => {
+                    for row in 0..tile_depths {
+                        let base_offset = row * run_modes;
+                        let dst = &mut output[row * range_count + group.start..][..group.len];
+                        if group_factors.all_finite && scratch.row_real[row] {
+                            let (re, im) = adiabatic_lanes_real(
+                                &scratch.base_re[base_offset..][..run_modes],
+                                &scratch.slope_re[base_offset..][..run_modes],
+                                &group_factors.weights,
+                                table,
+                                incoherent,
+                            );
+                            for (lane, out) in dst.iter_mut().enumerate() {
+                                *out = Complex64::new(f64::from(re[lane]), f64::from(im[lane]));
+                            }
+                        } else {
+                            if scratch.base_complex.is_empty() {
+                                // Only reachable when group_factors has non-finite values.
+                                scratch.base_complex.extend(
+                                    scratch.base_re.iter().map(|&re| Complex64::new(re, 0.0)),
+                                );
+                                scratch.slope_complex.extend(
+                                    scratch.slope_re.iter().map(|&re| Complex64::new(re, 0.0)),
+                                );
+                            }
+                            let values = adiabatic_lanes(
+                                &scratch.base_complex[base_offset..][..run_modes],
+                                &scratch.slope_complex[base_offset..][..run_modes],
+                                &group_factors.weights,
+                                table,
+                                incoherent,
+                            );
+                            dst.copy_from_slice(&values[..group.len]);
+                        }
+                    }
+                }
+                RangeValues::Scalar(table) => {
+                    let count = table.len() / group.len;
+                    for row in 0..tile_depths {
+                        let base_offset = row * run_modes;
+                        let dst = &mut output[row * range_count + group.start..][..group.len];
+                        if group_factors.all_finite && scratch.row_real[row] {
+                            adiabatic_scalar_real(
+                                &scratch.base_re[base_offset..][..run_modes],
+                                &scratch.slope_re[base_offset..][..run_modes],
+                                &group_factors.weights,
+                                table,
+                                group.len,
+                                incoherent,
+                                dst,
+                            );
+                        } else {
+                            if scratch.base_complex.is_empty() {
+                                scratch.base_complex.extend(
+                                    scratch.base_re.iter().map(|&re| Complex64::new(re, 0.0)),
+                                );
+                                scratch.slope_complex.extend(
+                                    scratch.slope_re.iter().map(|&re| Complex64::new(re, 0.0)),
+                                );
+                            }
+                            let base = &scratch.base_complex[base_offset..][..run_modes];
+                            let slope = &scratch.slope_complex[base_offset..][..run_modes];
+                            for (i, value) in dst.iter_mut().enumerate().take(group.len) {
+                                let contributions = base
+                                    .iter()
+                                    .zip(slope)
+                                    .zip(&table[i * count..(i + 1) * count])
+                                    .map(|((&base, &slope), term)| {
+                                        double(single(base + group_factors.weights[i] * slope))
+                                            * term
+                                    });
+                                *value = double(single(if incoherent {
+                                    Complex64::new(
+                                        contributions.map(|p| p.norm_sqr()).sum::<f64>().sqrt(),
+                                        0.0,
+                                    )
+                                } else {
+                                    contributions.sum()
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    Ok(())
+}
+
 /// One receiver depth's pressure at each range of a block, from its range factors.
+#[cfg(test)]
 fn adiabatic_row<'a>(
     groups: &'a [RangeGroup],
     factors: &'a [AdiabaticGroup],
@@ -714,29 +1100,38 @@ fn adiabatic(
                 let mut factors = AdiabaticGroup {
                     weights: [0.0; ADIABATIC_RANGE_LANES],
                     factors: RangeValues::new(group, steps[0].terms.len()),
+                    all_finite: true,
                 };
                 for (lane, step) in steps.iter().enumerate() {
                     factors.weights[lane] = step.w;
+                    factors.all_finite &= step.w.is_finite();
                     factors
                         .factors
                         .push_range(lane, step.factors(first, modes, &constants));
                 }
+                factors.all_finite &= factors.factors.all_finite();
                 factors
             },
         );
         drop(steps);
-        fill_rows(
+        fill_row_tiles(
             pressure,
             &first.receiver_depths_m,
             range_count,
             (start, len),
             largest,
-            |depth, output| {
-                for (value, pressure) in
-                    adiabatic_row(&groups, &factors, modes, depth, incoherent).zip(output)
-                {
-                    *pressure = value;
-                }
+            AdiabaticTileScratch::default,
+            |scratch, depths, output| {
+                adiabatic_tile(
+                    scratch,
+                    &groups,
+                    &factors,
+                    modes,
+                    depths,
+                    range_count,
+                    incoherent,
+                    output,
+                )
             },
         )?;
     }
@@ -767,64 +1162,203 @@ fn integrate(
     }
 }
 
-/// One receiver depth's coupled pressure, retaining f32 modal addition order.
-#[allow(clippy::float_cmp)]
-fn coupled_row(
-    groups: &[RangeGroup],
-    amplitudes: &[RangeValues],
-    modes: &[ModeSet],
-    first: &Case,
-    depth: f64,
-    output: &mut [Complex64],
-) {
-    let mut profile = None;
-    let mut shapes = Vec::new();
-    let finish = |sum: Complex32, range: f64| {
-        double(
-            if first.source_geometry == SourceGeometry::Point && range != 0.0 {
-                single(double(sum) / range.sqrt())
-            } else {
-                sum
-            },
-        )
-    };
-    for (group, amplitudes) in groups.iter().zip(amplitudes) {
-        if profile != Some(group.segment) {
-            profile = Some(group.segment);
-            let set = &modes[group.segment];
-            let at = bracket(set, depth);
-            shapes = set.modes.iter().map(|mode| sample_at(mode, at)).collect();
-        }
-        let ranges = &first.receiver_ranges_m[group.start..][..group.len];
-        let values = &mut output[group.start - groups[0].start..][..group.len];
-        match amplitudes {
-            RangeValues::Scalar(table) => {
-                let count = table.len() / group.len;
-                for (i, &range) in ranges.iter().enumerate() {
-                    let terms = &table[i * count..(i + 1) * count];
-                    let sum = terms.iter().zip(&shapes).map(|(a, shape)| a * shape).sum();
-                    values[i] = finish(sum, range);
-                }
-            }
-            RangeValues::Lanes(table) => {
-                let mut re = [0.0; FIELD_RANGE_LANES];
-                let mut im = [0.0; FIELD_RANGE_LANES];
-                for (a, shape) in table.iter().zip(&shapes) {
-                    for lane in 0..FIELD_RANGE_LANES {
-                        let contribution = Complex32::new(a.re[lane], a.im[lane]) * shape;
-                        re[lane] += contribution.re;
-                        im[lane] += contribution.im;
-                    }
-                }
-                for (lane, &range) in ranges.iter().enumerate() {
-                    values[lane] = finish(Complex32::new(re[lane], im[lane]), range);
-                }
-            }
-        }
-    }
+struct CoupledGroup {
+    amplitudes: RangeValues,
+    all_finite: bool,
 }
 
-#[allow(clippy::too_many_lines)]
+#[derive(Default)]
+struct CoupledTileScratch {
+    shapes_re: Vec<f32>,
+    shapes_complex: Vec<Complex32>,
+    row_real: Vec<bool>,
+}
+
+/// Real-eigenfunction fast path for coupled mode summation: halves inner-loop
+/// FP operations while keeping exact IEEE-754 sum bits on finite inputs.
+#[allow(clippy::needless_range_loop)]
+fn coupled_lanes_real(
+    shapes: &[f32],
+    table: &[super::RangePhaseLanes<f32, FIELD_RANGE_LANES>],
+) -> ([f32; FIELD_RANGE_LANES], [f32; FIELD_RANGE_LANES]) {
+    let mut re = [0.0_f32; FIELD_RANGE_LANES];
+    let mut im = [0.0_f32; FIELD_RANGE_LANES];
+    for (a, &shape) in table.iter().zip(shapes) {
+        for lane in 0..FIELD_RANGE_LANES {
+            re[lane] += a.re[lane] * shape;
+        }
+        for lane in 0..FIELD_RANGE_LANES {
+            im[lane] += a.im[lane] * shape;
+        }
+    }
+    (re, im)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn coupled_lanes_complex(
+    shapes: &[Complex32],
+    table: &[super::RangePhaseLanes<f32, FIELD_RANGE_LANES>],
+) -> ([f32; FIELD_RANGE_LANES], [f32; FIELD_RANGE_LANES]) {
+    let mut re = [0.0_f32; FIELD_RANGE_LANES];
+    let mut im = [0.0_f32; FIELD_RANGE_LANES];
+    for (a, shape) in table.iter().zip(shapes) {
+        for lane in 0..FIELD_RANGE_LANES {
+            let contribution = Complex32::new(a.re[lane], a.im[lane]) * shape;
+            re[lane] += contribution.re;
+            im[lane] += contribution.im;
+        }
+    }
+    (re, im)
+}
+
+/// Tile of receiver depths' coupled pressure, retaining f32 modal addition order.
+#[allow(clippy::float_cmp, clippy::too_many_arguments, clippy::too_many_lines)]
+fn coupled_tile(
+    scratch: &mut CoupledTileScratch,
+    groups: &[RangeGroup],
+    amplitudes: &[CoupledGroup],
+    modes: &[ModeSet],
+    first: &Case,
+    range_sqrt: &[f64],
+    block_start: usize,
+    depths: &[f64],
+    range_count: usize,
+    output: &mut [Complex64],
+) -> Result<(), DiagnosticReport> {
+    let tile_depths = depths.len();
+    let point = first.source_geometry == SourceGeometry::Point;
+    let finish = |sum: Complex32, sqrt_range: f64| {
+        double(if point && sqrt_range != 0.0 {
+            single(double(sum) / sqrt_range)
+        } else {
+            sum
+        })
+    };
+    let mut run_start = 0;
+    while run_start < groups.len() {
+        let segment = groups[run_start].segment;
+        let mut run_end = run_start + 1;
+        while run_end < groups.len() && groups[run_end].segment == segment {
+            run_end += 1;
+        }
+        let set = &modes[segment];
+        let run_modes = groups[run_start..run_end]
+            .iter()
+            .zip(&amplitudes[run_start..run_end])
+            .map(|(g, a)| a.amplitudes.mode_count(g.len))
+            .max()
+            .unwrap_or(0)
+            .min(set.modes.len());
+        let seg_modes = &set.modes[..run_modes];
+
+        scratch.shapes_re.clear();
+        scratch.shapes_complex.clear();
+        scratch.row_real.clear();
+        scratch
+            .shapes_re
+            .reserve(tile_depths.saturating_mul(run_modes));
+        scratch.row_real.reserve(tile_depths);
+
+        let mut any_complex = false;
+        for &depth in depths {
+            crate::cancellation::check()?;
+            let at = bracket(set, depth);
+            let mut imag_bits = 0_u32;
+            let mut finite = true;
+            for mode in seg_modes {
+                let s = sample_at(mode, at);
+                imag_bits |= s.im.to_bits();
+                finite &= s.re.is_finite();
+                scratch.shapes_re.push(s.re);
+            }
+            let is_real = imag_bits == 0 && finite;
+            scratch.row_real.push(is_real);
+            any_complex |= !is_real;
+        }
+        if any_complex {
+            scratch
+                .shapes_complex
+                .reserve(tile_depths.saturating_mul(run_modes));
+            for &depth in depths {
+                let at = bracket(set, depth);
+                for mode in seg_modes {
+                    scratch.shapes_complex.push(sample_at(mode, at));
+                }
+            }
+        }
+
+        for (group, group_amp) in groups[run_start..run_end]
+            .iter()
+            .zip(&amplitudes[run_start..run_end])
+        {
+            let sqrts = &range_sqrt[group.start - block_start..][..group.len];
+            match &group_amp.amplitudes {
+                RangeValues::Lanes(table) => {
+                    for row in 0..tile_depths {
+                        let base_offset = row * run_modes;
+                        let (re, im) = if group_amp.all_finite && scratch.row_real[row] {
+                            coupled_lanes_real(
+                                &scratch.shapes_re[base_offset..][..run_modes],
+                                table,
+                            )
+                        } else {
+                            if scratch.shapes_complex.is_empty() {
+                                scratch.shapes_complex.extend(
+                                    scratch.shapes_re.iter().map(|&re| Complex32::new(re, 0.0)),
+                                );
+                            }
+                            coupled_lanes_complex(
+                                &scratch.shapes_complex[base_offset..][..run_modes],
+                                table,
+                            )
+                        };
+                        let values = &mut output[row * range_count + group.start..][..group.len];
+                        for (lane, &sqrt_r) in sqrts.iter().enumerate() {
+                            values[lane] = finish(Complex32::new(re[lane], im[lane]), sqrt_r);
+                        }
+                    }
+                }
+                RangeValues::Scalar(table) => {
+                    let count = table.len() / group.len;
+                    for row in 0..tile_depths {
+                        let base_offset = row * run_modes;
+                        let values = &mut output[row * range_count + group.start..][..group.len];
+                        if group_amp.all_finite && scratch.row_real[row] {
+                            let shapes = &scratch.shapes_re[base_offset..][..run_modes];
+                            for (i, &sqrt_r) in sqrts.iter().enumerate() {
+                                let terms = &table[i * count..(i + 1) * count];
+                                let mut re = 0.0_f32;
+                                let mut im = 0.0_f32;
+                                for (a, &shape) in terms.iter().zip(shapes) {
+                                    re += a.re * shape;
+                                    im += a.im * shape;
+                                }
+                                values[i] = finish(Complex32::new(re, im), sqrt_r);
+                            }
+                        } else {
+                            if scratch.shapes_complex.is_empty() {
+                                scratch.shapes_complex.extend(
+                                    scratch.shapes_re.iter().map(|&re| Complex32::new(re, 0.0)),
+                                );
+                            }
+                            let shapes = &scratch.shapes_complex[base_offset..][..run_modes];
+                            for (i, &sqrt_r) in sqrts.iter().enumerate() {
+                                let terms = &table[i * count..(i + 1) * count];
+                                let sum =
+                                    terms.iter().zip(shapes).map(|(a, shape)| a * shape).sum();
+                                values[i] = finish(sum, sqrt_r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
 fn coupled(
     case: &FieldCase,
     modes: &[ModeSet],
@@ -887,16 +1421,39 @@ fn coupled(
                 table.push_range(lane, a[..count].iter().copied());
                 previous = range;
             }
-            amplitudes.push(table);
+            let all_finite = table.all_finite();
+            amplitudes.push(CoupledGroup {
+                amplitudes: table,
+                all_finite,
+            });
         }
-        let block = (groups[0].start, groups.iter().map(|g| g.len).sum());
-        fill_rows(
+        let block_start = groups[0].start;
+        let block_len: usize = groups.iter().map(|g| g.len).sum();
+        let range_sqrt: Vec<f64> = first.receiver_ranges_m[block_start..][..block_len]
+            .iter()
+            .map(|&r| if r == 0.0 { 0.0 } else { r.sqrt() })
+            .collect();
+        fill_row_tiles(
             pressure,
             &first.receiver_depths_m,
             range_count,
-            block,
+            (block_start, block_len),
             largest,
-            |depth, output| coupled_row(&groups, &amplitudes, modes, first, depth, output),
+            CoupledTileScratch::default,
+            |scratch, depths, output| {
+                coupled_tile(
+                    scratch,
+                    &groups,
+                    &amplitudes,
+                    modes,
+                    first,
+                    &range_sqrt,
+                    block_start,
+                    depths,
+                    range_count,
+                    output,
+                )
+            },
         )?;
     }
     Ok(())
@@ -1789,16 +2346,51 @@ mod range_lane_tests {
                             let mut factors = AdiabaticGroup {
                                 weights: [0.0; ADIABATIC_RANGE_LANES],
                                 factors: RangeValues::new(group, count),
+                                all_finite: true,
                             };
                             for (lane, step) in steps[group.start..][..group.len].iter().enumerate()
                             {
                                 factors.weights[lane] = step.w;
+                                factors.all_finite &= step.w.is_finite();
                                 factors.factors.push_range(lane, step.terms.iter().copied());
                             }
+                            factors.all_finite &= factors.factors.all_finite();
                             factors
                         })
                         .collect();
                     for threads in [1, 4] {
+                        let mut pressure = vec![Complex64::new(1.0, 1.0); expected.len()];
+                        crate::parallelism::with_threads(
+                            NonZeroUsize::new(threads).unwrap(),
+                            || {
+                                fill_row_tiles(
+                                    &mut pressure,
+                                    &depths,
+                                    ranges.len(),
+                                    (0, ranges.len()),
+                                    count.max(1),
+                                    AdiabaticTileScratch::default,
+                                    |scratch, tile_depths, output| {
+                                        adiabatic_tile(
+                                            scratch,
+                                            &groups,
+                                            &factors,
+                                            &modes,
+                                            tile_depths,
+                                            ranges.len(),
+                                            incoherent,
+                                            output,
+                                        )
+                                    },
+                                )
+                                .unwrap();
+                            },
+                        );
+                        assert_eq!(
+                            bits(&pressure),
+                            bits(&expected),
+                            "tiled {count} modes, {len} ranges/segment, incoherent={incoherent}, threads={threads}"
+                        );
                         let mut pressure = vec![Complex64::new(1.0, 1.0); expected.len()];
                         crate::parallelism::with_threads(
                             NonZeroUsize::new(threads).unwrap(),
@@ -1826,6 +2418,130 @@ mod range_lane_tests {
                             bits(&pressure),
                             bits(&expected),
                             "{count} modes, {len} ranges/segment, incoherent={incoherent}, threads={threads}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn real_adiabatic_tile_matches_scalar_including_zero_signed_and_non_finite() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ProfilesAd");
+        let case = crate::legacy::load_field_cases(
+            root.with_extension("env"),
+            root.with_extension("flp"),
+            crate::ModeSolver::Kraken,
+        )
+        .unwrap()
+        .remove(0);
+        let solved = solve_field(&case).unwrap();
+        let depths: Vec<f64> = (0..37).map(|i| f64::from(i) * 3.0 - 5.0).collect();
+        for count in [0, 1, 19] {
+            let mut modes = solved.modes.clone();
+            for set in &mut modes {
+                let original = set.modes.clone();
+                set.modes = original.iter().cycle().take(count).cloned().collect();
+                for mode in &mut set.modes {
+                    for value in &mut mode.eigenfunction {
+                        value.im = 0.0;
+                    }
+                }
+            }
+            for len in [1, 7, 8, 9, 17] {
+                let ranges: Vec<_> = (0..len * modes.len())
+                    .map(|i| f64::from(u32::try_from(i).unwrap()))
+                    .collect();
+                let boundaries: Vec<_> = (1..modes.len()).map(|i| ranges[i * len - 1]).collect();
+                let steps: Vec<_> = ranges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &range)| {
+                        let segment = i / len;
+                        AdiabaticRange {
+                            segment,
+                            right: (segment + 1).min(modes.len() - 1),
+                            range,
+                            w: f64::from(u32::try_from(i % len).unwrap())
+                                / f64::from(u32::try_from(len).unwrap()),
+                            terms: (0..count)
+                                .map(|m| {
+                                    if m == 0 && i == 0 {
+                                        Complex64::new(-0.0, 0.0)
+                                    } else {
+                                        let x = f64::from(u32::try_from(m + i + 1).unwrap());
+                                        Complex64::new(x.sin(), x.cos() / 3.0)
+                                    }
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect();
+                for incoherent in [false, true] {
+                    let expected: Vec<_> = depths
+                        .iter()
+                        .flat_map(|&depth| scalar_adiabatic_row(&steps, &modes, depth, incoherent))
+                        .collect();
+                    let groups = range_blocks::<ADIABATIC_RANGE_LANES>(
+                        &ranges,
+                        &boundaries,
+                        TABLE_VALUES,
+                        MIN_ADIABATIC_RANGES,
+                    )
+                    .next()
+                    .unwrap();
+                    let factors: Vec<_> = groups
+                        .iter()
+                        .map(|group| {
+                            let mut factors = AdiabaticGroup {
+                                weights: [0.0; ADIABATIC_RANGE_LANES],
+                                factors: RangeValues::new(group, count),
+                                all_finite: true,
+                            };
+                            for (lane, step) in steps[group.start..][..group.len].iter().enumerate()
+                            {
+                                factors.weights[lane] = step.w;
+                                factors.all_finite &= step.w.is_finite();
+                                factors.factors.push_range(lane, step.terms.iter().copied());
+                            }
+                            factors.all_finite &= factors.factors.all_finite();
+                            factors
+                        })
+                        .collect();
+                    for threads in [1, 4] {
+                        let mut pressure = vec![Complex64::new(1.0, 1.0); expected.len()];
+                        crate::parallelism::with_threads(
+                            NonZeroUsize::new(threads).unwrap(),
+                            || {
+                                fill_row_tiles(
+                                    &mut pressure,
+                                    &depths,
+                                    ranges.len(),
+                                    (0, ranges.len()),
+                                    count.max(1),
+                                    AdiabaticTileScratch::default,
+                                    |scratch, tile_depths, output| {
+                                        adiabatic_tile(
+                                            scratch,
+                                            &groups,
+                                            &factors,
+                                            &modes,
+                                            tile_depths,
+                                            ranges.len(),
+                                            incoherent,
+                                            output,
+                                        )
+                                    },
+                                )
+                                .unwrap();
+                            },
+                        );
+                        assert_eq!(
+                            bits(&pressure),
+                            bits(&expected),
+                            "real tiled {count} modes, len={len}, incoherent={incoherent}, threads={threads}"
                         );
                     }
                 }
