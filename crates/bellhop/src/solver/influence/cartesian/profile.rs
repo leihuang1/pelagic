@@ -9,7 +9,7 @@ pub(super) enum Edge {
 
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn interior(diff: f64, margin: f64) -> Result<f64, Edge> {
+pub(super) fn interior(diff: f64, margin: f64) -> Result<f64, Edge> {
     if diff <= -margin {
         Err(Edge::Miss)
     } else if diff > margin {
@@ -17,6 +17,20 @@ fn interior(diff: f64, margin: f64) -> Result<f64, Edge> {
     } else {
         Err(Edge::Uncertain)
     }
+}
+
+/// Outlined far-field Gaussian amplitude so `exp` and divisions stay off the
+/// hot near-field recurrence path.
+#[inline(never)]
+pub(super) fn gaussian_far_field_amplitude(
+    base: f64,
+    abs_q: f64,
+    geometric: f64,
+    distance: f64,
+) -> f64 {
+    let ratio = distance / geometric;
+    let constant = base / abs_q.sqrt();
+    constant * (-0.5 * ratio * ratio).exp()
 }
 
 pub(super) trait BeamProfile: Copy {

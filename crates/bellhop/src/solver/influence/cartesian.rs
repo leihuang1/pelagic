@@ -25,8 +25,9 @@ use super::{
 };
 use fast_plan::{
     CERTIFIED_LIBM_TARGET, FAST_MAX_NORMAL, FAST_MIN_NORMAL, FAST_MIN_WINDOW_DEPTHS, FastRangePlan,
-    PhaseRecurrence, StepPhasor, UniformDepthGrid, certified_complex32_normal, compute_step_phasor,
-    range_fast_field_plan, same_sign,
+    GaussRecurrence, GaussStep, PhaseRecurrence, StepPhasor, UniformDepthGrid,
+    certified_complex32_normal, compute_gauss_step, compute_step_phasor, range_fast_field_plan,
+    same_sign,
 };
 use profile::{BeamProfile, Gaussian, Hat};
 use routing::{amortizes_setup, crossed_ranges};
@@ -241,6 +242,117 @@ impl<B: BeamProfile> Segment<B> {
         ))
     }
 
+    /// Runs the certified-`f32` coherent recurrence depth window for Gaussian
+    /// beams with the near-field multiplicative Gaussian recurrence active,
+    /// avoiding per-depth `exp` and division calls on consecutive near-field hits.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_fast_gaussian_window<S: InfluenceSink>(
+        &self,
+        sink: &mut S,
+        depths: &[f64],
+        base_cell: usize,
+        ctx: &RangeHitContext<'_>,
+        plan: FastRangePlan,
+        fast: &FastSegment,
+        gauss_step: GaussStep,
+    ) -> Result<FastWindowOutcome, &'static str> {
+        let mut recurrence = PhaseRecurrence::new(fast.phasor.cos, fast.phasor.sin);
+        let mut gauss = GaussRecurrence::new(gauss_step);
+        let floor = self.profile.floor();
+        let cutoff_floor = B::CUTOFF * floor;
+        let inv_floor = self.profile.inv_floor();
+        let near_base = gauss_step.near_base;
+        let p_z = ctx.previous.position_m[1];
+        let p_q = ctx.previous.q[0];
+        let mut hit_count = 0_u32;
+        let mut cold_rounding = 0_u32;
+        for (offset, &receiver_depth) in depths.iter().enumerate() {
+            let cell_index = base_cell + offset;
+            let depth_delta = receiver_depth - p_z;
+            let fraction = (ctx.range_dot_t + depth_delta * self.tangent[1]) * fast.inv_length;
+            let signed_normal = ctx.range_dot_n + depth_delta * self.normal[1];
+            let normal_distance = signed_normal.abs();
+            let abs_q = (p_q + fraction * self.delta_q).abs();
+            let geometric = abs_q * ctx.inv_abs_q0;
+            let amplitude = if geometric < floor {
+                match profile::interior(cutoff_floor - normal_distance, plan.miss_margin) {
+                    Err(profile::Edge::Miss) => {
+                        recurrence.skip();
+                        gauss.skip();
+                        continue;
+                    }
+                    Err(profile::Edge::Uncertain) => {
+                        recurrence.skip();
+                        gauss.skip();
+                        observe!(|t| t.cold_boundary_hits += 1);
+                        if let Some(value) = self.exact_field_cold(depth_delta, ctx) {
+                            sink.record_field_value(cell_index, value)?;
+                        }
+                        continue;
+                    }
+                    Ok(_) => {
+                        observe!(|t| t.fast_near_field_hits += 1);
+                        let e = gauss.next(signed_normal * inv_floor);
+                        (near_base * abs_q.sqrt()) * e
+                    }
+                }
+            } else {
+                gauss.skip();
+                match profile::interior(B::CUTOFF * geometric - normal_distance, plan.miss_margin) {
+                    Err(profile::Edge::Miss) => {
+                        recurrence.skip();
+                        continue;
+                    }
+                    Err(profile::Edge::Uncertain) => {
+                        recurrence.skip();
+                        observe!(|t| t.cold_boundary_hits += 1);
+                        if let Some(value) = self.exact_field_cold(depth_delta, ctx) {
+                            sink.record_field_value(cell_index, value)?;
+                        }
+                        continue;
+                    }
+                    Ok(_) => {
+                        observe!(|t| t.fast_far_field_hits += 1);
+                        profile::gaussian_far_field_amplitude(
+                            fast.base_const,
+                            abs_q,
+                            geometric,
+                            normal_distance,
+                        )
+                    }
+                }
+            };
+            hit_count += 1;
+            if let Some(v) = eval_certified_coherent_value(
+                fraction,
+                amplitude,
+                amplitude.abs(),
+                self.base_phase,
+                self.delta_time,
+                ctx,
+                plan,
+                &mut recurrence,
+            ) {
+                observe!(|t| t.certified_field_hits += 1);
+                sink.record_field_value(cell_index, v)?;
+                continue;
+            }
+            observe!(|t| t.cold_rounding_hits += 1);
+            if let Some(value) = self.exact_field_cold(depth_delta, ctx) {
+                sink.record_field_value(cell_index, value)?;
+            }
+            cold_rounding += 1;
+            if cold_rounding >= 2 && cold_rounding * 2 >= hit_count {
+                return Ok(FastWindowOutcome::Bailed {
+                    next_offset: offset + 1,
+                    had_certified: hit_count > cold_rounding,
+                });
+            }
+        }
+        Ok(FastWindowOutcome::Completed)
+    }
+
     /// Runs the certified-`f32` coherent recurrence depth window, bailing out
     /// early to the exact suffix if repeated rounding-certification
     /// fallbacks dominate the window.
@@ -383,6 +495,7 @@ struct FastSegment {
     inv_length: f64,
     base_const: f64,
     phasor: StepPhasor,
+    gauss: Option<GaussStep>,
 }
 
 impl<B: BeamProfile> Segment<B> {
@@ -482,10 +595,24 @@ impl<B: BeamProfile> Segment<B> {
             self.delta_time.re,
             ctx.angular_frequency,
         )?;
+        let base_const = ctx.ratio * c.speed_mps.sqrt() * c.amplitude;
+        let gauss = if B::IS_HAT {
+            None
+        } else {
+            compute_gauss_step(
+                grid,
+                self.normal[1],
+                floor,
+                self.profile.inv_floor(),
+                base_const,
+                ctx.inv_abs_q0,
+            )
+        };
         Some(FastSegment {
             inv_length,
+            base_const,
             phasor,
-            base_const: ctx.ratio * c.speed_mps.sqrt() * c.amplitude,
+            gauss,
         })
     }
 
@@ -509,14 +636,23 @@ impl<B: BeamProfile> Segment<B> {
             let mut start = self.window_start;
             observe!(|t| t.fast_plan_attempts += 1);
             if let Some(plan) = range_fast_field_plan(window, self, ctx, fast) {
-                match self.accumulate_fast_window(
-                    sink,
-                    window,
-                    base_cell + start,
-                    ctx,
-                    plan,
-                    fast,
-                )? {
+                let outcome = if !B::IS_HAT
+                    && plan.use_gauss_recurrence
+                    && let Some(gauss_step) = fast.gauss
+                {
+                    self.accumulate_fast_gaussian_window(
+                        sink,
+                        window,
+                        base_cell + start,
+                        ctx,
+                        plan,
+                        fast,
+                        gauss_step,
+                    )?
+                } else {
+                    self.accumulate_fast_window(sink, window, base_cell + start, ctx, plan, fast)?
+                };
+                match outcome {
                     FastWindowOutcome::Completed => {
                         *bail_score = bail_score.saturating_sub(1);
                         continue;

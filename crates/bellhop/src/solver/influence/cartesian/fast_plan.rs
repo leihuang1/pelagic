@@ -23,6 +23,11 @@ pub(in crate::solver) const CERTIFIED_LIBM_TARGET: bool =
 /// before re-anchoring directly from `sin_cos`.
 const PHASE_REANCHOR_INTERVAL: usize = 64;
 
+/// Maximum consecutive near-field Gaussian hits advanced by the second-order
+/// multiplicative recurrence `E_{k+1} = E_k * M_k, M_{k+1} = M_k * C` before
+/// re-anchoring directly from `exp`.
+const GAUSS_REANCHOR_INTERVAL: usize = 64;
+
 /// Safe normal floating-point range for fast-algebra inputs so no eliminated
 /// intermediate (`speed / abs_q`, `q0 / abs_q`, `sigma * spreading`,
 /// `constant^2`, or `dtheta`) can overflow, underflow, or enter subnormals.
@@ -86,6 +91,35 @@ pub(super) struct PhaseRecurrence {
     steps_since_anchor: usize,
 }
 
+#[cold]
+#[inline(never)]
+fn phase_anchor_values(wt: f64, base_phase: f64) -> Option<(f64, f64)> {
+    let phase = wt - base_phase;
+    if !(wt.abs() <= 1.0e7 && phase.abs() <= 1.0e7) {
+        return None;
+    }
+    let (sin, cos) = (0.0 - phase).sin_cos();
+    Some((cos, sin))
+}
+
+#[cold]
+#[inline(never)]
+fn gauss_anchor_values(
+    steps: usize,
+    prev_m: f64,
+    prev_e: f64,
+    signed_r: f64,
+    dr: f64,
+    half_dr_sq: f64,
+) -> (f64, f64, usize) {
+    if steps == 0 {
+        let m = (-(prev_m * dr) - half_dr_sq).exp();
+        (prev_e * m, m, 1)
+    } else {
+        ((-0.5 * signed_r * signed_r).exp(), signed_r, 0)
+    }
+}
+
 impl PhaseRecurrence {
     #[inline(always)]
     #[allow(clippy::inline_always)]
@@ -126,18 +160,17 @@ impl PhaseRecurrence {
                 t.caustic_rotation_steps += usize::from(shift);
             });
         } else {
-            let wt = omega_delay();
-            let phase = wt - base_phase;
-            if !(wt.abs() <= 1.0e7 && phase.abs() <= 1.0e7) {
+            let Some((cos, sin)) = phase_anchor_values(omega_delay(), base_phase) else {
                 self.skip();
                 return None;
-            }
+            };
             observe!(|t| {
                 t.reanchors_after_interval +=
                     usize::from(self.steps_since_anchor == PHASE_REANCHOR_INTERVAL);
                 t.caustic_rotation_anchors += usize::from(shift);
             });
-            (self.sin, self.cos) = (0.0 - phase).sin_cos();
+            self.cos = cos;
+            self.sin = sin;
             self.steps_since_anchor = 0;
         }
         Some(if shift {
@@ -146,6 +179,116 @@ impl PhaseRecurrence {
             (self.cos, self.sin)
         })
     }
+}
+
+/// Segment-wide constants for the near-field Gaussian multiplicative recurrence
+/// `E_k = exp(-0.5 * (r0 + k * dr)^2)` on a uniform receiver-depth grid.
+#[derive(Clone, Copy)]
+pub(super) struct GaussStep {
+    pub(super) dr: f64,
+    pub(super) half_dr_sq: f64,
+    pub(super) c_step: f64,
+    pub(super) near_base: f64,
+    base_err: f64,
+}
+
+/// Advances `exp(-0.5 * r_k^2)` across consecutive near-field uniform depths
+/// using two multiplies per step (`m *= c_step; e *= m`), anchoring lazily so
+/// runs of length 1 or 2 never call more `exp`s than direct evaluation.
+pub(super) struct GaussRecurrence {
+    dr: f64,
+    half_dr_sq: f64,
+    c_step: f64,
+    e: f64,
+    /// Holds `r0` when `steps == 0`, and the ratio `M_{k-1}` when `steps >= 1`.
+    m: f64,
+    steps: usize,
+}
+
+impl GaussRecurrence {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(super) fn new(step: GaussStep) -> Self {
+        Self {
+            dr: step.dr,
+            half_dr_sq: step.half_dr_sq,
+            c_step: step.c_step,
+            e: 1.0,
+            m: 0.0,
+            steps: usize::MAX,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(super) fn skip(&mut self) {
+        self.steps = usize::MAX;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(super) fn next(&mut self, signed_r: f64) -> f64 {
+        if self.steps >= 1 && self.steps < GAUSS_REANCHOR_INTERVAL {
+            self.m *= self.c_step;
+            self.e *= self.m;
+            self.steps += 1;
+            self.e
+        } else {
+            (self.e, self.m, self.steps) = gauss_anchor_values(
+                self.steps,
+                self.m,
+                self.e,
+                signed_r,
+                self.dr,
+                self.half_dr_sq,
+            );
+            self.e
+        }
+    }
+}
+
+pub(super) fn compute_gauss_step(
+    grid: UniformDepthGrid,
+    normal_z: f64,
+    floor: f64,
+    inv_floor: f64,
+    base_const: f64,
+    inv_abs_q0: f64,
+) -> Option<GaussStep> {
+    if !(FAST_MIN_NORMAL..=FAST_MAX_NORMAL).contains(&floor)
+        || !(FAST_MIN_NORMAL..=FAST_MAX_NORMAL).contains(&inv_floor)
+        || !normal_z.is_finite()
+    {
+        return None;
+    }
+    let near_base = (base_const * inv_abs_q0) * inv_floor;
+    if !near_base.is_finite() || !(FAST_MIN_NORMAL..=FAST_MAX_NORMAL).contains(&near_base.abs()) {
+        return None;
+    }
+    let dr = (grid.dz * normal_z) * inv_floor;
+    if !dr.is_finite() || dr.abs() > 8.0 {
+        return None;
+    }
+    let dr_sq = dr * dr;
+    let half_dr_sq = 0.5 * dr_sq;
+    let c_step = (-dr_sq).exp();
+    #[allow(clippy::cast_precision_loss)]
+    let grid_gauss_err =
+        4.5 * (GAUSS_REANCHOR_INTERVAL as f64) * (dr.abs() / grid.dz) * grid.max_step_err;
+    if !grid_gauss_err.is_finite() || grid_gauss_err > 1.0e-10 {
+        return None;
+    }
+    // Over m <= 64 steps, accumulated rounding in `c_step` (`<= 4*dr^2` + libm),
+    // `M_0`, `E_0`, repeated multiplies, and `near_base * sqrt(|q|)` stays strictly
+    // inside this relative envelope.
+    let step_err = (8500.0 * dr_sq + 1100.0 * dr.abs() + 12_000.0) * f64::EPSILON;
+    Some(GaussStep {
+        dr,
+        half_dr_sq,
+        c_step,
+        near_base,
+        base_err: grid_gauss_err + step_err,
+    })
 }
 
 /// Shorter windows rarely repay range certification and the anchor `sin_cos`.
@@ -240,6 +383,7 @@ pub(super) struct FastRangePlan {
     /// or `|constant|` (Hat), covering amplitude, weight, and recurrence phase.
     pub(super) coherent_err: f64,
     pub(super) caustic_shift: bool,
+    pub(super) use_gauss_recurrence: bool,
 }
 
 pub(super) fn same_sign(a: f64, b: f64) -> bool {
@@ -249,7 +393,7 @@ pub(super) fn same_sign(a: f64, b: f64) -> bool {
 /// A lossless step alone is not a certificate. Bound the projection, phase
 /// drift and variation of q over the *actual* depth interval before rounding.
 #[inline]
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::too_many_lines)]
 pub(super) fn range_fast_field_plan<B: BeamProfile>(
     depths: &[f64],
     segment: &Segment<B>,
@@ -336,12 +480,27 @@ pub(super) fn range_fast_field_plan<B: BeamProfile>(
     }
 
     let q_rel = 4.0 * f64::EPSILON * (q_scale_max / min_abs_q);
+    let mut use_gauss_recurrence = false;
     let amp_err = if B::IS_HAT {
         1.52 * q_rel + 12.0 * f64::EPSILON
     } else {
         // At 4 sigma, |d ln(weight)/d ln(sigma)| <= 16 for the exponential.
         // The 80*EPSILON budget includes both libm exp errors (up to 8 ULP total).
-        18.0 * q_rel + 80.0 * f64::EPSILON
+        let mut base = 18.0 * q_rel + 80.0 * f64::EPSILON;
+        if let Some(gauss) = fast.gauss {
+            let normal_proj_scale = (ctx.range_dot_n.abs() + depth_scale * segment.normal[1].abs())
+                * segment.profile.inv_floor();
+            #[allow(clippy::cast_precision_loss)]
+            let arg_gauss_err = 18.0
+                * f64::EPSILON
+                * (normal_proj_scale + (GAUSS_REANCHOR_INTERVAL as f64) * gauss.dr.abs());
+            let gauss_err = gauss.base_err + arg_gauss_err;
+            if gauss_err <= 1.0e-7 {
+                base += gauss_err;
+                use_gauss_recurrence = true;
+            }
+        }
+        base
     };
     let coherent_err = 1.1 * (amp_err + phase_err) + 8.0 * f64::EPSILON;
     if !(coherent_err <= 1.0e-5) {
@@ -383,5 +542,6 @@ pub(super) fn range_fast_field_plan<B: BeamProfile>(
         miss_margin,
         coherent_err,
         caustic_shift,
+        use_gauss_recurrence,
     })
 }
