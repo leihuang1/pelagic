@@ -5,12 +5,15 @@ mod geo_beams;
 #[cfg(test)]
 mod tests;
 
-pub(super) use cartesian::fast_plan::{UniformDepthGrid, detect_uniform_depth_grid};
+pub(super) use cartesian::fast_plan::{
+    CERTIFIED_LIBM_TARGET, UniformDepthGrid, detect_uniform_depth_grid,
+};
+pub(super) use cartesian::geo_cartesian;
 #[cfg(test)]
 pub(super) use cartesian::testing::{
-    read_fast_path_telemetry, reset_fast_path_telemetry, with_forced_exact_p1,
+    FastPathTelemetry, read_fast_path_telemetry, reset_fast_path_telemetry,
+    with_forced_exact_cartesian,
 };
-pub(super) use cartesian::{geo_gaussian_cartesian, geo_hat_cartesian};
 pub(super) use cerveny::{cerveny_cartesian, cerveny_ray_centered};
 pub(super) use geo_beams::{geo_hat_ray_centered, simple_gaussian};
 
@@ -258,21 +261,10 @@ fn coherent_field_contribution(
     delay: Complex64,
     angular_frequency: f64,
 ) -> Complex32 {
-    let contribution = if delay.im.to_bits() == 0
-        && delay.re.is_finite()
-        && angular_frequency.is_finite()
-        && angular_frequency > 0.0
-        && phase_radians.is_finite()
-    {
-        let arg_re = angular_frequency * delay.re - phase_radians;
-        if arg_re.is_finite() {
-            let im = 0.0 - arg_re;
-            let (sin, cos) = im.sin_cos();
-            Complex64::new(amplitude * cos, amplitude * sin)
-        } else {
-            let exponent = Complex64::new(0.0, -1.0) * (angular_frequency * delay - phase_radians);
-            amplitude * exp(exponent)
-        }
+    let arg_re = angular_frequency * delay.re - phase_radians;
+    let contribution = if delay.im.to_bits() == 0 && angular_frequency > 0.0 && arg_re.is_finite() {
+        let (sin, cos) = (0.0 - arg_re).sin_cos();
+        Complex64::new(amplitude * cos, amplitude * sin)
     } else {
         let exponent = Complex64::new(0.0, -1.0) * (angular_frequency * delay - phase_radians);
         amplitude * exp(exponent)

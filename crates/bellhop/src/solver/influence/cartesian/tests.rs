@@ -1,12 +1,14 @@
 use super::fast_plan::detect_uniform_depth_grid;
-use super::testing::{read_fast_path_telemetry, reset_fast_path_telemetry, with_forced_exact_p1};
-use super::{Complex32, Complex64, RayState, Recorder, geo_gaussian_cartesian, geo_hat_cartesian};
+use super::testing::{
+    read_fast_path_telemetry, reset_fast_path_telemetry, with_forced_exact_cartesian,
+};
+use super::{Complex32, Complex64, RayState, Recorder, geo_cartesian};
 use crate::model::BeamFamily;
 use crate::solver::influence::{Effects, InfluenceCounts, InfluenceLimits, InfluenceTarget, apply};
 
 #[test]
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
-fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identical() {
+fn cartesian_matches_independent_reference_and_apply_record_is_bit_identical() {
     use crate::Case;
     use crate::model::{RunKind, SourceGeometry};
     use std::f64::consts::PI;
@@ -20,14 +22,12 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
         mid_window_sign_flips: usize,
     }
 
-    // Completely self-contained textbook P1 scalar reference (uses raw `/`,
-    // `Complex64::exp`, and direct BELLHOP formulas — never calls `eval_*_exact_*`,
-    // `coherent_field_contribution`, `fast_exp_neg8`, or `PhaseRecurrence`).
-    let reference_p1 = |case: &Case,
-                        states: &[RayState],
-                        launch_angle_radians: f64,
-                        angular_spacing_radians: f64,
-                        coherent: bool|
+    // Independent scalar formulas: no production geometry, weighting or phase recurrence.
+    let reference = |case: &Case,
+                     states: &[RayState],
+                     launch_angle_radians: f64,
+                     angular_spacing_radians: f64,
+                     coherent: bool|
      -> (Vec<Complex32>, CoverageStats) {
         let positions = &case.environment.positions;
         let ranges = &positions.receiver_ranges_m;
@@ -151,7 +151,7 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
 
     let make_states = |t_im0: f64, t_im1: f64, t_re_scale: f64| -> Vec<RayState> {
         let c = 1500.0_f64;
-        // Four-segment ray exercising every Cartesian P2 path on the same uniform grid:
+        // Four-segment ray exercising every Cartesian recurrence path on the same uniform grid:
         // - Seg 1 (`[0,200]->[180,260]`, `q: 1.5M -> 1.2M`, `r = 30`): wide far-field
         //   `q > 0` segment so BOTH Hat (~95 consecutive hits) and Gaussian (~300 hits)
         //   cross the 64-step `PhaseRecurrence` re-anchor boundary on the production fast path.
@@ -368,35 +368,17 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
                     limit: 1 << 20,
                     full: false,
                 };
-                match beam_family {
-                    BeamFamily::GeometricGaussianCartesian => {
-                        geo_gaussian_cartesian(
-                            &case,
-                            &states,
-                            0.3,
-                            angular_spacing,
-                            true,
-                            grid,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    BeamFamily::GeometricHatCartesian => {
-                        geo_hat_cartesian(
-                            &case,
-                            &states,
-                            0.3,
-                            angular_spacing,
-                            true,
-                            grid,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    _ => unreachable!(),
-                }
+                geo_cartesian(
+                    &case,
+                    &states,
+                    0.3,
+                    angular_spacing,
+                    true,
+                    grid,
+                    None,
+                    &mut recorder,
+                )
+                .unwrap();
                 let (raw_runs, raw_values) = match &effects {
                     Effects::Field { runs, values, .. } => (
                         runs.iter().map(|r| (r.start_cell, r.len)).collect(),
@@ -431,44 +413,26 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
                     limits: &limits,
                     counts: &mut counts,
                 };
-                match beam_family {
-                    BeamFamily::GeometricGaussianCartesian => {
-                        geo_gaussian_cartesian(
-                            &case,
-                            &states,
-                            0.3,
-                            angular_spacing,
-                            true,
-                            grid,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    BeamFamily::GeometricHatCartesian => {
-                        geo_hat_cartesian(
-                            &case,
-                            &states,
-                            0.3,
-                            angular_spacing,
-                            true,
-                            grid,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    _ => unreachable!(),
-                }
+                geo_cartesian(
+                    &case,
+                    &states,
+                    0.3,
+                    angular_spacing,
+                    true,
+                    grid,
+                    None,
+                    &mut recorder,
+                )
+                .unwrap();
                 field
             };
 
             reset_fast_path_telemetry();
             let direct_apply = run_apply();
             let telemetry = read_fast_path_telemetry();
-            let (recorded_apply, p2_runs, p2_values) = run_record();
-            let (_, exact_runs, exact_values) = with_forced_exact_p1(run_record);
-            let (expected, coverage) = reference_p1(&case, &states, 0.3, angular_spacing, coherent);
+            let (recorded_apply, fast_runs, fast_values) = run_record();
+            let (_, exact_runs, exact_values) = with_forced_exact_cartesian(run_record);
+            let (expected, coverage) = reference(&case, &states, 0.3, angular_spacing, coherent);
 
             // Prove directly from production telemetry that the fast path actually
             // certified and wrote hits (not merely entered before falling back),
@@ -479,7 +443,7 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
                     coverage.mid_window_sign_flips >= 1,
                     "{beam_family:?}/{label}: expected mid-window caustic sign flip"
                 );
-                if coherent {
+                if coherent && super::CERTIFIED_LIBM_TARGET {
                     assert!(
                         telemetry.certified_field_hits >= 100
                             && telemetry.recurrence_steps >= 70
@@ -508,15 +472,15 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
             // Compare raw per-hit recorded runs & Complex32 values BEFORE replay
             // so even signed-zero (`-0.0` vs `+0.0`) per-hit mismatches are caught.
             assert_eq!(
-                p2_runs, exact_runs,
+                fast_runs, exact_runs,
                 "raw FieldRun layout mismatch for {beam_family:?}/{label}"
             );
             assert_eq!(
-                p2_values.len(),
+                fast_values.len(),
                 exact_values.len(),
                 "raw hit count mismatch for {beam_family:?}/{label}"
             );
-            for (hit, (a, e)) in p2_values.iter().zip(&exact_values).enumerate() {
+            for (hit, (a, e)) in fast_values.iter().zip(&exact_values).enumerate() {
                 assert_eq!(
                     (a.re.to_bits(), a.im.to_bits()),
                     (e.re.to_bits(), e.im.to_bits()),
@@ -536,7 +500,7 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
                 assert_eq!(
                     (a.re.to_bits(), a.im.to_bits()),
                     (e.re.to_bits(), e.im.to_bits()),
-                    "certified-f32 P2 vs independent P1 mismatch at cell {cell} for {beam_family:?}/{label}: got={a:?} ref={e:?}"
+                    "certified-f32 recurrence vs independent reference mismatch at cell {cell} for {beam_family:?}/{label}: got={a:?} ref={e:?}"
                 );
             }
         }
@@ -545,11 +509,11 @@ fn cartesian_p2_matches_independent_p1_reference_and_apply_record_is_bit_identic
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn projection_division_overflow_matches_exact_p1() {
+fn projection_division_overflow_matches_exact() {
     use crate::model::{RunKind, SourceGeometry};
-    // Astra Review #4 Blocker #1 kernel repro — `z * (1 / L) == f64::MAX`
-    // (finite) while P1's `z / L == +Inf` turns `Inf * 0.0` into `NaN`. P2 must
-    // never return a finite certified value or false miss when P1 produces `NaN`.
+    // `z * (1 / L) == f64::MAX`
+    // (finite) while the exact path's `z / L == +Inf` turns `Inf * 0.0` into `NaN`. recurrence must
+    // never return a finite certified value or false miss when reference produces `NaN`.
     let doc = include_bytes!("../../../../../../examples/cases/bellhop/field-g/field-g.json");
     let z = f64::from_bits(0x7fee_6666_6666_6666);
     let l = 0.95_f64;
@@ -608,46 +572,18 @@ fn projection_division_overflow_matches_exact_p1() {
                     limit: usize::MAX,
                     full: false,
                 };
-                match beam_family {
-                    BeamFamily::GeometricHatCartesian => {
-                        geo_hat_cartesian(
-                            &case,
-                            &states,
-                            0.0,
-                            1.0,
-                            true,
-                            None,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    BeamFamily::GeometricGaussianCartesian => {
-                        geo_gaussian_cartesian(
-                            &case,
-                            &states,
-                            0.0,
-                            1.0,
-                            true,
-                            None,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    _ => unreachable!(),
-                }
+                geo_cartesian(&case, &states, 0.0, 1.0, true, None, None, &mut recorder).unwrap();
                 match effects {
                     Effects::Field { values, .. } => values,
                     _ => unreachable!(),
                 }
             };
             let fast = run_raw();
-            let exact = with_forced_exact_p1(run_raw);
+            let exact = with_forced_exact_cartesian(run_raw);
             assert_eq!(fast.len(), exact.len(), "{beam_family:?}/{kind:?}");
             assert!(
                 exact.iter().any(|v| v.re.is_nan()),
-                "expected P1 NaN for {beam_family:?}/{kind:?}, got {exact:?}"
+                "expected reference NaN for {beam_family:?}/{kind:?}, got {exact:?}"
             );
             for (a, e) in fast.iter().zip(&exact) {
                 assert_eq!(
@@ -673,7 +609,7 @@ fn projection_division_overflow_matches_exact_p1() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn controlled_exact_destructive_null_matches_p1_across_platforms() {
+fn controlled_exact_destructive_null_matches_reference_across_platforms() {
     use crate::model::RunKind;
     // Platform-independent controlled exact destructive-interference null:
     // two identical rays with opposite amplitudes (+1, -1) cancel to exact zero
@@ -763,44 +699,17 @@ fn controlled_exact_destructive_null_matches_p1_across_platforms() {
                     limits: &limits,
                     counts: &mut counts,
                 };
-                match beam_family {
-                    BeamFamily::GeometricHatCartesian => {
-                        geo_hat_cartesian(
-                            &case,
-                            states,
-                            0.0,
-                            0.05,
-                            true,
-                            grid,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    BeamFamily::GeometricGaussianCartesian => {
-                        geo_gaussian_cartesian(
-                            &case,
-                            states,
-                            0.0,
-                            0.05,
-                            true,
-                            grid,
-                            None,
-                            &mut recorder,
-                        )
-                        .unwrap();
-                    }
-                    _ => unreachable!(),
-                }
+                geo_cartesian(&case, states, 0.0, 0.05, true, grid, None, &mut recorder).unwrap();
             }
             field
         };
         reset_fast_path_telemetry();
         let fast = run_two();
         let tel = read_fast_path_telemetry();
-        let exact = with_forced_exact_p1(run_two);
-        assert!(
+        let exact = with_forced_exact_cartesian(run_two);
+        assert_eq!(
             tel.certified_field_hits >= 10,
+            super::CERTIFIED_LIBM_TARGET,
             "{beam_family:?}: expected certified fast hits during exact null cancellation, got {tel:?}"
         );
         for (i, (a, e)) in fast.iter().zip(&exact).enumerate() {

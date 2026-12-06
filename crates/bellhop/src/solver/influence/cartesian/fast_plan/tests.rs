@@ -1,52 +1,5 @@
-use super::{Complex64, RayState};
-
-#[test]
-fn fast_exp_neg8_matches_std_exp_within_four_ulps() {
-    use super::fast_exp_neg8;
-
-    for &zero in &[0.0_f64, -0.0_f64] {
-        assert_eq!(fast_exp_neg8(zero).to_bits(), 1.0_f64.to_bits());
-    }
-    // Include worst-case 4-ULP boundary point (`-4.505456673639364`) explicitly.
-    for &x in &[-4.505_456_673_639_364_f64, -8.0, -4.0, -1.0e-12] {
-        let fast = fast_exp_neg8(x);
-        let exact = x.exp();
-        let rel = (fast - exact).abs() / exact;
-        let ulp = fast.to_bits().abs_diff(exact.to_bits());
-        assert!(
-            rel < 1.0e-15 && ulp <= 4,
-            "x={x} fast={fast} exact={exact} rel={rel} ulp={ulp}"
-        );
-    }
-    for i in 0..=20_000_u32 {
-        let x = -8.0 * f64::from(i) / 20_000.0;
-        let fast = fast_exp_neg8(x);
-        let exact = x.exp();
-        let rel = (fast - exact).abs() / exact;
-        let ulp = fast.to_bits().abs_diff(exact.to_bits());
-        assert!(
-            rel < 1.0e-15 && ulp <= 4,
-            "x={x} fast={fast} exact={exact} rel={rel} ulp={ulp}"
-        );
-    }
-    // Outside [-8.0, 0.0] (and NaN), fallback matches `f64::exp` bit for bit.
-    for x in [
-        -8.000_001,
-        -100.0,
-        -1000.0,
-        1.0e-15,
-        1.0,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NAN,
-    ] {
-        assert_eq!(
-            fast_exp_neg8(x).to_bits(),
-            x.exp().to_bits(),
-            "fallback mismatch for x={x:?}"
-        );
-    }
-}
+use super::RayState;
+use num_complex::Complex64;
 
 #[test]
 fn detect_uniform_depth_grid_validates_spacing_and_rejects_irregular() {
@@ -99,16 +52,17 @@ fn phase_recurrence_matches_direct_sin_cos_across_reanchors_skips_and_caustics()
     let (step_sin, step_cos) = dtheta.sin_cos();
     let mut rec = PhaseRecurrence::new(step_cos, step_sin);
 
-    for offset in (0..200_usize).filter(|&i| !(21..=24).contains(&i)) {
+    for offset in 0..200_usize {
+        if (21..=24).contains(&offset) {
+            rec.skip();
+            continue;
+        }
         #[allow(clippy::cast_precision_loss)]
         let delay_re = delay0 + (offset as f64) * d_delay;
         let caustic_shift = (50..120).contains(&offset);
-        let (cos, sin) = if rec.can_step(offset) {
-            rec.step(offset, caustic_shift)
-        } else {
-            rec.anchor(offset, delay_re, base_phase, omega, caustic_shift)
-                .expect("finite phase")
-        };
+        let (cos, sin) = rec
+            .next(caustic_shift, base_phase, || omega * delay_re)
+            .unwrap();
         let phase = if caustic_shift {
             base_phase + PI / 2.0
         } else {
@@ -122,15 +76,11 @@ fn phase_recurrence_matches_direct_sin_cos_across_reanchors_skips_and_caustics()
     }
 
     // Large `omega * delay_re` rejects anchoring even if `base_phase` cancels it.
-    assert!(
-        rec.anchor(300, 1.0e5, omega * 1.0e5, omega, false)
-            .is_none()
-    );
-    assert!(!rec.can_step(301));
-    assert!(rec.anchor(301, 1.0e12, 0.0, omega, false).is_none());
-    assert!(!rec.can_step(302));
-    assert!(rec.anchor(302, f64::NAN, 0.0, omega, false).is_none());
-    assert!(!rec.can_step(303));
+    rec.skip();
+    assert!(rec.next(false, omega * 1.0e5, || omega * 1.0e5).is_none());
+    assert!(rec.next(false, 0.0, || omega * 1.0e12).is_none());
+    assert!(rec.next(false, 0.0, || f64::NAN).is_none());
+    assert!(rec.steps_since_anchor >= super::PHASE_REANCHOR_INTERVAL);
 
     // Ultra-small step / huge segment / huge frequency must not underflow into a
     // bogus unit step phasor, and large per-segment phase must disable recurrence.
@@ -148,36 +98,30 @@ fn phase_recurrence_matches_direct_sin_cos_across_reanchors_skips_and_caustics()
     };
     assert!(
         super::compute_step_phasor(
-            Some(super::UniformDepthGrid {
+            super::UniformDepthGrid {
                 dz: 2.0_f64.powi(-744),
                 max_step_err: 0.0,
-            }),
-            12,
+            },
             &dummy_state,
             &dummy_state,
             0.5,
             2.0_f64.powi(-332),
-            Complex64::new(2.0_f64.powi(332) / 1500.0, 0.0),
-            0.0,
-            0.0,
+            2.0_f64.powi(332) / 1500.0,
             2.0 * PI * 1.0e226,
         )
         .is_none()
     );
     assert!(
         super::compute_step_phasor(
-            Some(super::UniformDepthGrid {
+            super::UniformDepthGrid {
                 dz: 2.0_f64.powi(-20),
                 max_step_err: 0.0,
-            }),
-            12,
+            },
             &dummy_state,
             &dummy_state,
             0.5,
             1.0 / 32.0,
-            Complex64::new(32.0 / 1500.0, 0.0),
-            0.0,
-            0.0,
+            32.0 / 1500.0,
             2.0 * PI * 1.0e12,
         )
         .is_none()
@@ -220,6 +164,9 @@ fn certified_complex32_normal_rejects_zero_crossings_midpoints_and_nan() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn fast_range_plan_guards_projection_overflow_cancellation_and_lossy() {
+    use super::{FastSegment, RangeHitContext, Segment};
+    use crate::solver::influence::cartesian::profile::Hat;
+
     let depths = [0.0, 1.0, 2.0, 3.0];
     let base_state = RayState {
         position_m: [0.0, 1.0e12],
@@ -233,150 +180,83 @@ fn fast_range_plan_guards_projection_overflow_cancellation_and_lossy() {
         top_bounces: 0,
         bottom_bounces: 0,
     };
-    let next_state = RayState {
-        position_m: [1.0, 1.0e12 + 1.0],
-        travel_time_s: Complex64::new(1.0, 0.0),
-        ..base_state
+    let geom = Segment {
+        profile: Hat,
+        length: 1.0,
+        tangent: [0.0, 1.0],
+        normal: [-1.0, 0.0],
+        delta_q: 0.0,
+        delta_time: Complex64::new(1.0, 0.0),
+        minimum_depth: 0.0,
+        maximum_depth: 3.0,
+        window_start: 0,
+        window_end: 4,
+        base_phase: 0.0,
     };
-    let sp = super::StepPhasor {
-        cos: 1.0,
-        sin: 0.0,
-        dtheta_abs: 1.0e3,
-        grid_phase_err: 0.0,
+    let fast = FastSegment {
+        inv_length: 1.0,
+        base_const: 1.0,
+        phasor: super::StepPhasor {
+            cos: 1.0,
+            sin: 0.0,
+            dtheta_abs: 1.0e3,
+            grid_phase_err: 0.0,
+        },
     };
-    // Huge cancellation between `range_dot_t = +1e12` and `(depth - prev_z) * tz = -1e12`
-    // keeps `f0, f1` small while P1's per-depth projection suffers 1e-4 rounding error.
-    let plan = super::range_fast_field_plan(
-        false,
-        &depths,
-        0,
-        depths.len(),
-        &base_state,
-        &next_state,
-        1.0,
-        1.0,
-        0.0,
-        1.0 / 1000.0,
-        1.0,
-        0.0,
-        0.0,
-        100.0,
-        Complex64::new(1.0, 0.0),
-        0.0,
-        1.0e12,
-        0.0,
-        1.0e3,
-        sp,
-    );
-    assert!(
-        plan.is_none(),
-        "recurrence fast plan must reject huge range_dot_t/depth_delta cancellation"
-    );
-
-    // Near-overflow fraction (`f0 > f64::MAX / 2`) must be rejected so P1's
-    // `projection / segment_length` cannot overflow to `±Inf` while fast stays finite.
-    // Set `delta_time = 0` so `frac_phase_span == 0` and ONLY the `max_abs_f` guard
-    // rejects the window (verified by guard-removal mutation testing).
-    let overflow_prev = RayState {
+    let ctx = RangeHitContext {
+        state_index: 1,
+        previous: &base_state,
+        current: &base_state,
+        range_dot_t: 1.0e12,
+        range_dot_n: 0.0,
+        q0: 1000.0,
+        inv_abs_q0: 0.001,
+        ratio: 1.0,
+        launch_angle_degrees: 0.0,
+        frequency_hz: 1000.0 / (2.0 * std::f64::consts::PI),
+        angular_frequency: 1000.0,
+    };
+    // A small fraction obtained by cancelling two large projected terms.
+    assert!(super::range_fast_field_plan(&depths, &geom, &ctx, &fast).is_none());
+    let prev = RayState {
         position_m: [0.0, 0.0],
         ..base_state
     };
-    let overflow_curr = RayState {
-        position_m: [1.0e-309, 0.95],
-        ..base_state
+    let ctx = RangeHitContext {
+        previous: &prev,
+        range_dot_t: 0.0,
+        ..ctx
     };
-    let overflow_plan = super::range_fast_field_plan(
-        true,
-        &[f64::from_bits(0x7fee_6666_6666_6666)],
-        0,
-        1,
-        &overflow_prev,
-        &overflow_curr,
-        1.0,
-        1.0 / 0.95,
-        0.0,
-        1.0 / 1000.0,
-        1.0,
-        0.0,
-        0.0,
-        100.0,
-        Complex64::new(0.0, 0.0),
-        0.0,
-        0.0,
-        0.0,
-        1.0e3,
-        sp,
-    );
+    let geom = Segment {
+        delta_time: Complex64::new(0.0, 0.0),
+        length: 0.95,
+        ..geom
+    };
+    let fast = FastSegment {
+        inv_length: 1.0 / 0.95,
+        ..fast
+    };
+    // Multiplication by the reciprocal stays finite where exact division overflows.
     assert!(
-        overflow_plan.is_none(),
-        "fast plan must reject near-overflow fraction where P1 division overflows"
+        super::range_fast_field_plan(&[f64::from_bits(0x7fee_6666_6666_6666)], &geom, &ctx, &fast)
+            .is_none()
     );
-    // Same inputs with `f0 = 0.45 * f64::MAX / 0.95 < 0.5 * f64::MAX` must pass,
-    // proving the `max_abs_f > 0.5 * f64::MAX` guard is what rejects `overflow_plan`.
-    let below_overflow_plan = super::range_fast_field_plan(
-        true,
-        &[0.45 * f64::MAX],
-        0,
-        1,
-        &overflow_prev,
-        &overflow_curr,
-        1.0,
-        1.0 / 0.95,
-        0.0,
-        1.0 / 1000.0,
-        1.0,
-        0.0,
-        0.0,
-        100.0,
-        Complex64::new(0.0, 0.0),
-        0.0,
-        0.0,
-        0.0,
-        1.0e3,
-        sp,
-    );
-    assert!(
-        below_overflow_plan.is_some(),
-        "identical inputs below `0.5 * f64::MAX` must succeed so the overflow guard stays discriminative"
-    );
-
-    // Lossy segments (`travel_time_s.im != 0`) route directly to exact P1.
-    let lossy_prev = RayState {
-        position_m: [0.0, 0.0],
+    assert!(super::range_fast_field_plan(&[0.45 * f64::MAX], &geom, &ctx, &fast).is_some());
+    // The phase domain needs headroom for the exact path's caustic shift.
+    let shifted = Segment {
+        base_phase: 1.0e7 - 1.0,
+        ..geom
+    };
+    assert!(super::range_fast_field_plan(&depths, &shifted, &ctx, &fast).is_none());
+    // No range plan is attempted unless both endpoints passed lossless step setup.
+    let lossy = RayState {
         travel_time_s: Complex64::new(0.1, -1.0e-4),
-        ..base_state
+        ..prev
     };
-    let lossy_curr = RayState {
-        position_m: [10.0, 0.0],
-        travel_time_s: Complex64::new(0.2, -1.0e-4),
-        ..base_state
-    };
-    let lossy_plan = super::range_fast_field_plan(
-        false,
-        &depths,
-        0,
-        depths.len(),
-        &lossy_prev,
-        &lossy_curr,
-        0.0,
-        0.1,
-        0.0,
-        1.0 / 1000.0,
-        1.0,
-        0.0,
-        0.0,
-        100.0,
-        Complex64::new(0.1, 0.0),
-        0.0,
-        5.0,
-        0.0,
-        1.0e3,
-        sp,
-    );
-    assert!(
-        lossy_plan.is_none(),
-        "fast plan must reject lossy segments and route them to exact P1"
-    );
+    let grid = super::detect_uniform_depth_grid(&depths).unwrap();
+    for (p, c) in [(&lossy, &prev), (&prev, &lossy)] {
+        assert!(super::compute_step_phasor(grid, p, c, 0.0, 0.1, 0.1, 1.0e3).is_none());
+    }
 
     // Exact TwoSum captures non-zero rounding remainder on cross-sign large steps.
     let g = super::detect_uniform_depth_grid(&[-1.0e16, 1.0, 1.0e16 + 2.0])
@@ -385,4 +265,37 @@ fn fast_range_plan_guards_projection_overflow_cancellation_and_lossy() {
         g.max_step_err >= 1.0,
         "TwoSum must capture rounding remainder of `1.0 - (-1e16)`, got {g:?}"
     );
+}
+
+#[test]
+fn certified_libm_target_matches_only_release_triples() {
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    ] {
+        assert!(
+            super::is_certified_libm_target(target),
+            "expected release target {target} to be certified"
+        );
+    }
+    for target in [
+        "aarch64_be-unknown-linux-gnu",
+        "aarch64-oe-linux-gnu",
+        "x86_64-oe-linux-gnu",
+        "x86_64-uwp-windows-msvc",
+        "x86_64-win7-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "x86_64h-apple-darwin",
+        "x86_64-unknown-linux-musl",
+        "x86_64-unknown-linux-gnuasan",
+        "wasm32-unknown-unknown",
+    ] {
+        assert!(
+            !super::is_certified_libm_target(target),
+            "expected non-release target {target} to use exact path"
+        );
+    }
 }

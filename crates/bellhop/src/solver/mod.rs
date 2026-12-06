@@ -13,9 +13,9 @@ pub use crate::result::*;
 
 use boundary::{BoundaryGeometry, BoundarySide};
 use influence::{
-    Effects, InfluenceCounts, InfluenceLimits, InfluenceTarget, Recorder, UniformDepthGrid,
-    cerveny_cartesian, cerveny_ray_centered, detect_uniform_depth_grid, geo_gaussian_cartesian,
-    geo_hat_cartesian, geo_hat_ray_centered, scale_arrivals, scale_pressure, simple_gaussian,
+    CERTIFIED_LIBM_TARGET, Effects, InfluenceCounts, InfluenceLimits, InfluenceTarget, Recorder,
+    UniformDepthGrid, cerveny_cartesian, cerveny_ray_centered, detect_uniform_depth_grid,
+    geo_cartesian, geo_hat_ray_centered, scale_arrivals, scale_pressure, simple_gaussian,
 };
 use integrator::{
     AnalyticMunkKind, CLinearKind, CubicSplineKind, N2LinearKind, PchipKind, QuadrilateralKind,
@@ -242,11 +242,13 @@ fn run_inner(
         )
         && case.environment.run.receiver_grid == ReceiverGrid::Rectilinear
         && case.environment.positions.receiver_depths_m.is_sorted();
-    let uniform_depth_grid = if depths_sorted && case.environment.run.kind == RunKind::Coherent {
-        detect_uniform_depth_grid(&case.environment.positions.receiver_depths_m)
-    } else {
-        None
-    };
+    let uniform_depth_grid =
+        if CERTIFIED_LIBM_TARGET && depths_sorted && case.environment.run.kind == RunKind::Coherent
+        {
+            detect_uniform_depth_grid(&case.environment.positions.receiver_depths_m)
+        } else {
+            None
+        };
     let cancel_token = crate::cancellation::current();
     let angles = selected_angles(case);
     // Workers trace and evaluate rays ahead; this thread applies them in launch
@@ -713,31 +715,23 @@ fn record_influence(
     recorder: &mut Recorder<'_, '_>,
 ) -> Result<(), &'static str> {
     match case.environment.run.beam_family {
-        Some(BeamFamily::GeometricHatCartesian) => geo_hat_cartesian(
-            case,
-            states,
-            launch_angle_radians,
-            angular_spacing_radians,
-            depths_sorted,
-            uniform_depth_grid,
-            cancel_token,
-            recorder,
-        ),
+        Some(BeamFamily::GeometricHatCartesian | BeamFamily::GeometricGaussianCartesian) => {
+            geo_cartesian(
+                case,
+                states,
+                launch_angle_radians,
+                angular_spacing_radians,
+                depths_sorted,
+                uniform_depth_grid,
+                cancel_token,
+                recorder,
+            )
+        }
         Some(BeamFamily::GeometricHatRayCentered) => geo_hat_ray_centered(
             case,
             states,
             launch_angle_radians,
             angular_spacing_radians,
-            recorder,
-        ),
-        Some(BeamFamily::GeometricGaussianCartesian) => geo_gaussian_cartesian(
-            case,
-            states,
-            launch_angle_radians,
-            angular_spacing_radians,
-            depths_sorted,
-            uniform_depth_grid,
-            cancel_token,
             recorder,
         ),
         Some(BeamFamily::SimpleGaussian) => simple_gaussian(

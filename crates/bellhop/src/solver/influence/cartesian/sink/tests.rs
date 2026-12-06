@@ -89,38 +89,12 @@ fn field_run_writer_handles_revisited_cells_exact_limit_and_cancellation() {
             Some(&cancel),
         ));
         for cell in 1..256 {
-            sink.record_hit(
-                cell,
-                0,
-                1.0,
-                0.0,
-                Complex64::new(0.1, 0.0),
-                0.0,
-                0.0,
-                0,
-                0,
-                0.0,
-                50.0,
-                2.0 * std::f64::consts::PI * 50.0,
-            )
-            .unwrap();
+            sink.record_field_value(cell, Complex32::new(1.0, 0.0))
+                .unwrap();
         }
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let err = sink
-            .record_hit(
-                256,
-                0,
-                1.0,
-                0.0,
-                Complex64::new(0.1, 0.0),
-                0.0,
-                0.0,
-                0,
-                0,
-                0.0,
-                50.0,
-                2.0 * std::f64::consts::PI * 50.0,
-            )
+            .record_field_value(256, Complex32::new(1.0, 0.0))
             .unwrap_err();
         assert_eq!(err, "simulation cancelled");
     }

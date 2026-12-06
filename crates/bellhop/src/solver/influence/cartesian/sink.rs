@@ -1,5 +1,5 @@
 use super::{
-    AtomicBool, CartesianKernel, Case, Complex32, Complex64, RayState, Recorder, UniformDepthGrid,
+    AtomicBool, CartesianRay, Complex32, RangeHitContext, RayState, Recorder,
     coherent_field_contribution, incoherent_field_contribution,
 };
 use crate::solver::influence::{
@@ -9,41 +9,46 @@ use crate::solver::influence::{
 #[cfg(test)]
 mod tests;
 
-/// Monomorphized sink for Cartesian geometric influence loops so each run kind
-/// and Apply/Record mode gets a branch-free inner loop with dead fields
-/// (such as `atan2` receiver angles in field runs) statically eliminated.
+#[inline]
+fn check_cell(cell: usize, cancel: Option<&AtomicBool>) -> Result<(), &'static str> {
+    if cell.is_multiple_of(256) {
+        crate::cancellation::check_token(cancel)?;
+    }
+    Ok(())
+}
+
+/// Exact hits are lazy: an eigenray needs the intersection, not the weight,
+/// phase or delay. Certified coherent fields can write a rounded cell directly.
 pub(super) trait InfluenceSink {
-    const NEEDS_RECEIVER_ANGLE: bool;
-    const NEEDS_INCOHERENT: bool;
-    const IS_EIGENRAYS: bool;
-    const IS_FIELD: bool;
-    const IS_COHERENT_FIELD: bool;
+    const NEEDS_RECEIVER_ANGLE: bool = false;
+    const NEEDS_INCOHERENT: bool = false;
+    const IS_COHERENT_FIELD: bool = false;
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_hit(
-        &mut self,
-        cell_index: usize,
-        state_index: usize,
-        amplitude: f64,
-        phase_radians: f64,
-        delay: Complex64,
-        source_angle_degrees: f64,
-        receiver_angle_degrees: f64,
-        top_bounces: u32,
-        bottom_bounces: u32,
-        incoherent_intensity: f64,
-        frequency_hz: f64,
-        angular_frequency: f64,
-    ) -> Result<(), &'static str>;
-
+    // Keep the exact Gaussian weight and field write in the same depth loop.
+    // Otherwise LLVM outlines a call per accepted cell, even on lossy rays.
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn record_field_value(
+    fn record_hit(
         &mut self,
-        _cell_index: usize,
-        _value: Complex32,
+        cell: usize,
+        ctx: &RangeHitContext<'_>,
+        candidate: impl FnOnce() -> ArrivalCandidate,
     ) -> Result<(), &'static str> {
-        unreachable!("only implemented for field sinks")
+        let c = candidate();
+        let value = if Self::IS_COHERENT_FIELD {
+            coherent_field_contribution(
+                c.amplitude,
+                c.phase_radians,
+                c.delay,
+                ctx.angular_frequency,
+            )
+        } else {
+            incoherent_field_contribution(c.incoherent_intensity, c.delay.im, ctx.angular_frequency)
+        };
+        self.record_field_value(cell, value)
+    }
+    fn record_field_value(&mut self, _cell: usize, _value: Complex32) -> Result<(), &'static str> {
+        unreachable!("only field sinks receive rounded contributions")
     }
 }
 
@@ -51,54 +56,13 @@ struct ApplyField<'a, const COHERENT: bool> {
     pressure: &'a mut [Complex32],
     cancel: Option<&'a AtomicBool>,
 }
-
 impl<const COHERENT: bool> InfluenceSink for ApplyField<'_, COHERENT> {
-    const NEEDS_RECEIVER_ANGLE: bool = false;
     const NEEDS_INCOHERENT: bool = !COHERENT;
-    const IS_EIGENRAYS: bool = false;
-    const IS_FIELD: bool = true;
     const IS_COHERENT_FIELD: bool = COHERENT;
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn record_hit(
-        &mut self,
-        cell_index: usize,
-        _state_index: usize,
-        amplitude: f64,
-        phase_radians: f64,
-        delay: Complex64,
-        _source_angle_degrees: f64,
-        _receiver_angle_degrees: f64,
-        _top_bounces: u32,
-        _bottom_bounces: u32,
-        incoherent_intensity: f64,
-        _frequency_hz: f64,
-        angular_frequency: f64,
-    ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.cancel)?;
-        }
-        let contribution = if COHERENT {
-            coherent_field_contribution(amplitude, phase_radians, delay, angular_frequency)
-        } else {
-            incoherent_field_contribution(incoherent_intensity, delay.im, angular_frequency)
-        };
-        self.pressure[cell_index] += contribution;
-        Ok(())
-    }
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn record_field_value(
-        &mut self,
-        cell_index: usize,
-        value: Complex32,
-    ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.cancel)?;
-        }
-        self.pressure[cell_index] += value;
+    #[inline]
+    fn record_field_value(&mut self, cell: usize, value: Complex32) -> Result<(), &'static str> {
+        check_cell(cell, self.cancel)?;
+        self.pressure[cell] += value;
         Ok(())
     }
 }
@@ -181,51 +145,12 @@ impl Drop for FieldRunWriter<'_> {
 struct RecordField<'a, const COHERENT: bool>(FieldRunWriter<'a>);
 
 impl<const COHERENT: bool> InfluenceSink for RecordField<'_, COHERENT> {
-    const NEEDS_RECEIVER_ANGLE: bool = false;
     const NEEDS_INCOHERENT: bool = !COHERENT;
-    const IS_EIGENRAYS: bool = false;
-    const IS_FIELD: bool = true;
     const IS_COHERENT_FIELD: bool = COHERENT;
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn record_hit(
-        &mut self,
-        cell_index: usize,
-        _state_index: usize,
-        amplitude: f64,
-        phase_radians: f64,
-        delay: Complex64,
-        _source_angle_degrees: f64,
-        _receiver_angle_degrees: f64,
-        _top_bounces: u32,
-        _bottom_bounces: u32,
-        incoherent_intensity: f64,
-        _frequency_hz: f64,
-        angular_frequency: f64,
-    ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.0.cancel)?;
-        }
-        let value = if COHERENT {
-            coherent_field_contribution(amplitude, phase_radians, delay, angular_frequency)
-        } else {
-            incoherent_field_contribution(incoherent_intensity, delay.im, angular_frequency)
-        };
-        self.0.push(cell_index, value)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn record_field_value(
-        &mut self,
-        cell_index: usize,
-        value: Complex32,
-    ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.0.cancel)?;
-        }
-        self.0.push(cell_index, value)
+    #[inline]
+    fn record_field_value(&mut self, cell: usize, value: Complex32) -> Result<(), &'static str> {
+        check_cell(cell, self.0.cancel)?;
+        self.0.push(cell, value)
     }
 }
 
@@ -235,106 +160,23 @@ struct ApplyArrivals<'a> {
     counts: &'a mut InfluenceCounts,
     cancel: Option<&'a AtomicBool>,
 }
-
 impl InfluenceSink for ApplyArrivals<'_> {
     const NEEDS_RECEIVER_ANGLE: bool = true;
-    const NEEDS_INCOHERENT: bool = false;
-    const IS_EIGENRAYS: bool = false;
-    const IS_FIELD: bool = false;
-    const IS_COHERENT_FIELD: bool = false;
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
+    #[inline]
     fn record_hit(
         &mut self,
-        cell_index: usize,
-        _state_index: usize,
-        amplitude: f64,
-        phase_radians: f64,
-        delay: Complex64,
-        source_angle_degrees: f64,
-        receiver_angle_degrees: f64,
-        top_bounces: u32,
-        bottom_bounces: u32,
-        _incoherent_intensity: f64,
-        frequency_hz: f64,
-        _angular_frequency: f64,
+        cell: usize,
+        ctx: &RangeHitContext<'_>,
+        candidate: impl FnOnce() -> ArrivalCandidate,
     ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.cancel)?;
-        }
+        check_cell(cell, self.cancel)?;
         add_arrival(
-            &mut self.receivers[cell_index],
-            ArrivalCandidate {
-                amplitude,
-                phase_radians,
-                delay,
-                source_angle_degrees,
-                receiver_angle_degrees,
-                top_bounces,
-                bottom_bounces,
-                incoherent_intensity: 0.0,
-            },
-            frequency_hz,
+            &mut self.receivers[cell],
+            candidate(),
+            ctx.frequency_hz,
             self.limits,
             self.counts,
         )
-    }
-}
-
-struct RecordArrivals<'a> {
-    candidates: &'a mut Vec<(usize, ArrivalCandidate)>,
-    max_len: usize,
-    full: &'a mut bool,
-    cancel: Option<&'a AtomicBool>,
-}
-
-impl InfluenceSink for RecordArrivals<'_> {
-    const NEEDS_RECEIVER_ANGLE: bool = true;
-    const NEEDS_INCOHERENT: bool = false;
-    const IS_EIGENRAYS: bool = false;
-    const IS_FIELD: bool = false;
-    const IS_COHERENT_FIELD: bool = false;
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn record_hit(
-        &mut self,
-        cell_index: usize,
-        _state_index: usize,
-        amplitude: f64,
-        phase_radians: f64,
-        delay: Complex64,
-        source_angle_degrees: f64,
-        receiver_angle_degrees: f64,
-        top_bounces: u32,
-        bottom_bounces: u32,
-        _incoherent_intensity: f64,
-        _frequency_hz: f64,
-        _angular_frequency: f64,
-    ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.cancel)?;
-        }
-        self.candidates.push((
-            cell_index,
-            ArrivalCandidate {
-                amplitude,
-                phase_radians,
-                delay,
-                source_angle_degrees,
-                receiver_angle_degrees,
-                top_bounces,
-                bottom_bounces,
-                incoherent_intensity: 0.0,
-            },
-        ));
-        if self.candidates.len() < self.max_len {
-            Ok(())
-        } else {
-            *self.full = true;
-            Err("influence record limit reached")
-        }
     }
 }
 
@@ -345,41 +187,27 @@ struct ApplyEigenrays<'a> {
     counts: &'a mut InfluenceCounts,
     cancel: Option<&'a AtomicBool>,
 }
-
+impl RangeHitContext<'_> {
+    fn eigenray(&self, cell_index: usize) -> EigenrayHit {
+        EigenrayHit {
+            cell_index,
+            state_index: self.state_index,
+            source_angle_degrees: self.launch_angle_degrees,
+        }
+    }
+}
 impl InfluenceSink for ApplyEigenrays<'_> {
-    const NEEDS_RECEIVER_ANGLE: bool = false;
-    const NEEDS_INCOHERENT: bool = false;
-    const IS_EIGENRAYS: bool = true;
-    const IS_FIELD: bool = false;
-    const IS_COHERENT_FIELD: bool = false;
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
+    #[inline]
     fn record_hit(
         &mut self,
-        cell_index: usize,
-        state_index: usize,
-        _amplitude: f64,
-        _phase_radians: f64,
-        _delay: Complex64,
-        source_angle_degrees: f64,
-        _receiver_angle_degrees: f64,
-        _top_bounces: u32,
-        _bottom_bounces: u32,
-        _incoherent_intensity: f64,
-        _frequency_hz: f64,
-        _angular_frequency: f64,
+        cell: usize,
+        ctx: &RangeHitContext<'_>,
+        _: impl FnOnce() -> ArrivalCandidate,
     ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.cancel)?;
-        }
+        check_cell(cell, self.cancel)?;
         add_eigenray(
             self.receivers,
-            EigenrayHit {
-                cell_index,
-                state_index,
-                source_angle_degrees,
-            },
+            ctx.eigenray(cell),
             self.states,
             self.limits,
             self.counts,
@@ -387,46 +215,32 @@ impl InfluenceSink for ApplyEigenrays<'_> {
     }
 }
 
-struct RecordEigenrays<'a> {
-    hits: &'a mut Vec<EigenrayHit>,
+/// Fixed-size records, unlike the compressed field runs. Reaching (not
+/// exceeding) the byte budget gives the ray back to the applying thread.
+struct Limited<'a, T> {
+    items: &'a mut Vec<T>,
     max_len: usize,
     full: &'a mut bool,
     cancel: Option<&'a AtomicBool>,
 }
-
-impl InfluenceSink for RecordEigenrays<'_> {
-    const NEEDS_RECEIVER_ANGLE: bool = false;
-    const NEEDS_INCOHERENT: bool = false;
-    const IS_EIGENRAYS: bool = true;
-    const IS_FIELD: bool = false;
-    const IS_COHERENT_FIELD: bool = false;
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn record_hit(
-        &mut self,
-        cell_index: usize,
-        state_index: usize,
-        _amplitude: f64,
-        _phase_radians: f64,
-        _delay: Complex64,
-        source_angle_degrees: f64,
-        _receiver_angle_degrees: f64,
-        _top_bounces: u32,
-        _bottom_bounces: u32,
-        _incoherent_intensity: f64,
-        _frequency_hz: f64,
-        _angular_frequency: f64,
-    ) -> Result<(), &'static str> {
-        if cell_index.is_multiple_of(256) {
-            crate::cancellation::check_token(self.cancel)?;
+impl<'a, T> Limited<'a, T> {
+    fn new(
+        items: &'a mut Vec<T>,
+        limit: usize,
+        full: &'a mut bool,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            items,
+            max_len: limit.div_ceil(std::mem::size_of::<T>()),
+            full,
+            cancel,
         }
-        self.hits.push(EigenrayHit {
-            cell_index,
-            state_index,
-            source_angle_degrees,
-        });
-        if self.hits.len() < self.max_len {
+    }
+    #[inline]
+    fn push(&mut self, item: T) -> Result<(), &'static str> {
+        self.items.push(item);
+        if self.items.len() < self.max_len {
             Ok(())
         } else {
             *self.full = true;
@@ -434,15 +248,34 @@ impl InfluenceSink for RecordEigenrays<'_> {
         }
     }
 }
+impl InfluenceSink for Limited<'_, (usize, ArrivalCandidate)> {
+    const NEEDS_RECEIVER_ANGLE: bool = true;
+    #[inline]
+    fn record_hit(
+        &mut self,
+        cell: usize,
+        _: &RangeHitContext<'_>,
+        candidate: impl FnOnce() -> ArrivalCandidate,
+    ) -> Result<(), &'static str> {
+        check_cell(cell, self.cancel)?;
+        self.push((cell, candidate()))
+    }
+}
+impl InfluenceSink for Limited<'_, EigenrayHit> {
+    #[inline]
+    fn record_hit(
+        &mut self,
+        cell: usize,
+        ctx: &RangeHitContext<'_>,
+        _: impl FnOnce() -> ArrivalCandidate,
+    ) -> Result<(), &'static str> {
+        check_cell(cell, self.cancel)?;
+        self.push(ctx.eigenray(cell))
+    }
+}
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(super) fn dispatch_cartesian<K: CartesianKernel>(
-    case: &Case,
-    states: &[RayState],
-    launch_angle_radians: f64,
-    angular_spacing_radians: f64,
-    sorted: bool,
-    uniform_depth_grid: Option<UniformDepthGrid>,
+pub(super) fn dispatch_cartesian<B: super::BeamProfile>(
+    ray: &CartesianRay<'_>,
     cancel: Option<&AtomicBool>,
     recorder: &mut Recorder<'_, '_>,
 ) -> Result<(), &'static str> {
@@ -454,53 +287,25 @@ pub(super) fn dispatch_cartesian<K: CartesianKernel>(
             limits,
             counts,
         } => match target {
-            InfluenceTarget::Field(pressure) if *coherent => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                uniform_depth_grid,
-                &mut ApplyField::<true> { pressure, cancel },
-            ),
-            InfluenceTarget::Field(pressure) => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                None,
-                &mut ApplyField::<false> { pressure, cancel },
-            ),
-            InfluenceTarget::Arrivals(receivers) => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                None,
-                &mut ApplyArrivals {
-                    receivers,
-                    limits,
-                    counts,
-                    cancel,
-                },
-            ),
-            InfluenceTarget::Eigenrays(receivers) => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                None,
-                &mut ApplyEigenrays {
-                    receivers,
-                    states: ray_states,
-                    limits,
-                    counts,
-                    cancel,
-                },
-            ),
+            InfluenceTarget::Field(pressure) if *coherent => {
+                ray.run::<B, _>(&mut ApplyField::<true> { pressure, cancel })
+            }
+            InfluenceTarget::Field(pressure) => {
+                ray.run::<B, _>(&mut ApplyField::<false> { pressure, cancel })
+            }
+            InfluenceTarget::Arrivals(receivers) => ray.run::<B, _>(&mut ApplyArrivals {
+                receivers,
+                limits,
+                counts,
+                cancel,
+            }),
+            InfluenceTarget::Eigenrays(receivers) => ray.run::<B, _>(&mut ApplyEigenrays {
+                receivers,
+                states: ray_states,
+                limits,
+                counts,
+                cancel,
+            }),
         },
         Recorder::Record {
             effects,
@@ -511,52 +316,18 @@ pub(super) fn dispatch_cartesian<K: CartesianKernel>(
                 coherent,
                 runs,
                 values,
-            } if *coherent => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                uniform_depth_grid,
-                &mut RecordField::<true>(FieldRunWriter::new(runs, values, *limit, full, cancel)),
-            ),
-            Effects::Field { runs, values, .. } => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                None,
-                &mut RecordField::<false>(FieldRunWriter::new(runs, values, *limit, full, cancel)),
-            ),
-            Effects::Arrivals(candidates) => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                None,
-                &mut RecordArrivals {
-                    candidates,
-                    max_len: limit.div_ceil(std::mem::size_of::<(usize, ArrivalCandidate)>()),
-                    full,
-                    cancel,
-                },
-            ),
-            Effects::Eigenrays(hits) => K::run(
-                case,
-                states,
-                launch_angle_radians,
-                angular_spacing_radians,
-                sorted,
-                None,
-                &mut RecordEigenrays {
-                    hits,
-                    max_len: limit.div_ceil(std::mem::size_of::<EigenrayHit>()),
-                    full,
-                    cancel,
-                },
-            ),
+            } if *coherent => ray.run::<B, _>(&mut RecordField::<true>(FieldRunWriter::new(
+                runs, values, *limit, full, cancel,
+            ))),
+            Effects::Field { runs, values, .. } => ray.run::<B, _>(&mut RecordField::<false>(
+                FieldRunWriter::new(runs, values, *limit, full, cancel),
+            )),
+            Effects::Arrivals(candidates) => {
+                ray.run::<B, _>(&mut Limited::new(candidates, *limit, full, cancel))
+            }
+            Effects::Eigenrays(hits) => {
+                ray.run::<B, _>(&mut Limited::new(hits, *limit, full, cancel))
+            }
         },
     }
 }

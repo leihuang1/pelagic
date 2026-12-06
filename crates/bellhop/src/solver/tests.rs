@@ -1,4 +1,5 @@
 use super::*;
+use influence::CERTIFIED_LIBM_TARGET;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -63,7 +64,7 @@ fn record_sizes_never_change_outcomes() {
     }
 }
 
-/// Regression for Blocker #1: a valid cubic-spline case whose interpolated
+/// A valid cubic-spline case whose interpolated
 /// sound speed goes negative can invert the depth window bounds; slicing
 /// must treat an inverted window as empty instead of panicking.
 #[test]
@@ -122,7 +123,7 @@ fn negative_spline_sound_speed_inverted_depth_window_returns_empty_arrivals() {
     }
 }
 
-/// Regression for Bug #2: when step reduction underflows `step_m` and
+/// When step reduction underflows `step_m` and
 /// `full_step` to `+0.0`, `0.0 / 0.0` must still yield `NaN` (`BH0302`)
 /// rather than taking the `step_m == full_step` fast path as weight `1.0`.
 #[test]
@@ -241,11 +242,11 @@ fn make_isovelocity_case(
     Case::from_definition(definition).unwrap().value
 }
 
-/// Regression for P2 Blocker #1: a receiver lying exactly on the P1
+/// A receiver lying exactly on the reference
 /// `normal_distance == 4 * sigma` boundary must remain rejected in both
 /// coherent and incoherent Gaussian runs rather than flipping to an `exp(-8)` hit.
 #[test]
-fn gaussian_4sigma_cutoff_preserves_p1_miss_at_boundary() {
+fn gaussian_4sigma_cutoff_preserves_reference_miss_at_boundary() {
     use crate::model::SourceGeometry;
 
     for kind in [RunKind::Coherent, RunKind::Incoherent] {
@@ -280,7 +281,7 @@ fn gaussian_4sigma_cutoff_preserves_p1_miss_at_boundary() {
 
         // Multi-depth uniform coherent grid (`depth_count >= 12` inside the beam window)
         // enters the certified fast path and delegates the boundary cell to
-        // `gaussian_field_exact_cold`.
+        // `exact_field_cold`.
         if kind == RunKind::Coherent {
             let target = 3.087_413_785_385_218;
             let step = (target - 1.0) / 11.0;
@@ -309,9 +310,10 @@ fn gaussian_4sigma_cutoff_preserves_p1_miss_at_boundary() {
             })
             .unwrap();
             let telemetry = influence::read_fast_path_telemetry();
-            assert!(
+            assert_eq!(
                 telemetry.cold_boundary_hits >= 1,
-                "expected gaussian_field_exact_cold to fire at 4*sigma boundary for {kind:?}, got {telemetry:?}"
+                CERTIFIED_LIBM_TARGET,
+                "expected exact_field_cold to fire at 4*sigma boundary for {kind:?}, got {telemetry:?}"
             );
             let boundary_pressure = result.field_sources[0].samples[11].pressure;
             assert_eq!(
@@ -323,11 +325,11 @@ fn gaussian_4sigma_cutoff_preserves_p1_miss_at_boundary() {
     }
 }
 
-/// Regression for P2 Blocker #2: large-phase segments and ultra-high-frequency
-/// fine grids must bypass fast fraction/recurrence and match same-platform exact P1.
+/// Large-phase segments and ultra-high-frequency
+/// fine grids must bypass fast fraction/recurrence and match the same-platform exact path.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn hat_large_phase_and_high_frequency_match_p1() {
+fn hat_large_phase_and_high_frequency_match_reference() {
     use crate::model::SourceGeometry;
 
     // 2a: f = 1e18 Hz, where 1 ULP in `fraction` becomes radians of phase.
@@ -349,7 +351,7 @@ fn hat_large_phase_and_high_frequency_match_p1() {
         None,
     );
     let expected_large = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        influence::with_forced_exact_p1(|| run(&case_large, SimulationLimits::default()))
+        influence::with_forced_exact_cartesian(|| run(&case_large, SimulationLimits::default()))
     })
     .unwrap();
     let result_large = run(&case_large, SimulationLimits::default()).unwrap();
@@ -362,7 +364,7 @@ fn hat_large_phase_and_high_frequency_match_p1() {
         assert_eq!(
             (a.pressure.re.to_bits(), a.pressure.im.to_bits()),
             (e.pressure.re.to_bits(), e.pressure.im.to_bits()),
-            "large-phase cell {idx} must match exact P1: got {:?} ref {:?}",
+            "large-phase cell {idx} must match the exact path: got {:?} ref {:?}",
             a.pressure,
             e.pressure
         );
@@ -393,7 +395,7 @@ fn hat_large_phase_and_high_frequency_match_p1() {
         None,
     );
     let expected_hf = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        influence::with_forced_exact_p1(|| run(&case_hf, SimulationLimits::default()))
+        influence::with_forced_exact_cartesian(|| run(&case_hf, SimulationLimits::default()))
     })
     .unwrap();
     let result_hf = run(&case_hf, SimulationLimits::default()).unwrap();
@@ -406,7 +408,7 @@ fn hat_large_phase_and_high_frequency_match_p1() {
         assert_eq!(
             (a.pressure.re.to_bits(), a.pressure.im.to_bits()),
             (e.pressure.re.to_bits(), e.pressure.im.to_bits()),
-            "high-frequency cell {idx} must match exact P1: got {:?} ref {:?}",
+            "high-frequency cell {idx} must match the exact path: got {:?} ref {:?}",
             a.pressure,
             e.pressure
         );
@@ -450,7 +452,7 @@ fn hat_large_phase_and_high_frequency_match_p1() {
     }
 }
 
-/// Regression for P2 Bug #3: large-offset grids `[D, D, D+1]` and `[D, D+2, D+3]`
+/// Large-offset grids `[D, D, D+1]` and `[D, D+2, D+3]`
 /// with `D = 2^52` must not be misclassified as uniform; identical coordinates must
 /// yield identical pressures and uneven grids must match single-depth runs.
 #[test]
@@ -533,11 +535,11 @@ fn large_offset_duplicate_and_uneven_depths_disable_recurrence() {
     }
 }
 
-/// Regression for P2 Bug #4: catastrophic cancellation in `previous.q + fraction * delta_q`
-/// where exact P1 yields `q == 0` (`BH0302`) must trigger exact re-evaluation rather than
+/// Catastrophic cancellation in `previous.q + fraction * delta_q`
+/// where the exact path yields `q == 0` (`BH0302`) must trigger exact re-evaluation rather than
 /// returning a finite pressure from fast `fraction`.
 #[test]
-fn gaussian_q_cancellation_preserves_p1_bh0302() {
+fn gaussian_q_cancellation_preserves_reference_bh0302() {
     use crate::model::SourceGeometry;
 
     for kind in [RunKind::Coherent, RunKind::Incoherent] {
@@ -569,14 +571,14 @@ fn gaussian_q_cancellation_preserves_p1_bh0302() {
     }
 }
 
-/// Regression for P2 Edge-case #5: extreme subnormal/near-overflow `abs_q`
-/// where P1's eliminated intermediates (`q0 / q`, `speed / abs_q`) overflow must
-/// take the exact path and match P1's result (`0` or `BH0302`).
+/// Extreme subnormal/near-overflow `abs_q`
+/// where reference intermediates (`q0 / q`, `speed / abs_q`) overflow must
+/// preserve the reference outcome (`0` or `BH0302`).
 #[test]
-fn extreme_dynamic_range_intermediates_match_p1() {
+fn extreme_dynamic_range_intermediates_match_reference() {
     use crate::model::SourceGeometry;
 
-    // 5a: Gaussian incoherent line source at r = 1e-307 -> P1 `q0 / q` overflows -> 0.
+    // 5a: Gaussian incoherent line source at r = 1e-307 -> reference `q0 / q` overflows -> 0.
     let case_gauss = make_isovelocity_case(
         RunKind::Incoherent,
         BeamFamily::GeometricGaussianCartesian,
@@ -602,7 +604,7 @@ fn extreme_dynamic_range_intermediates_match_p1() {
     );
 
     // 5b: Hat coherent line source at r = 1e-310 with source amplitude 1e-150 ->
-    // P1 `speed / abs_q` overflows before sqrt -> BH0302.
+    // reference `speed / abs_q` overflows before sqrt -> BH0302.
     let case_hat = make_isovelocity_case(
         RunKind::Coherent,
         BeamFamily::GeometricHatCartesian,
@@ -630,21 +632,34 @@ fn extreme_dynamic_range_intermediates_match_p1() {
     );
 }
 
-/// Runs a case under both P2 (1T and 2T) and same-platform forced exact P1 (1T),
-/// asserting identical `Ok` complex sample bit patterns or identical `Err` diagnostic
-/// `(severity, code, field)` lists. Using same-platform exact P1 avoids platform-specific
-/// libm 1-ULP differences on boundary-tuned cases while preserving strict bit-identity.
-fn assert_case_matches_exact_p1(
+/// Compare 1T and 2T to a forced scalar solve with the same libm. Compare
+/// component bits on success and ordered diagnostics on failure.
+fn assert_case_matches_exact(
     label: &str,
     json: &[u8],
 ) -> Result<SimulationResult, crate::DiagnosticReport> {
+    compare_cartesian_paths(label, json).0
+}
+
+fn compare_cartesian_paths(
+    label: &str,
+    json: &[u8],
+) -> (
+    Result<SimulationResult, crate::DiagnosticReport>,
+    influence::FastPathTelemetry,
+) {
     let case = crate::json::load_case_document(json).unwrap().value;
     let expected = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        influence::with_forced_exact_p1(|| run(&case, SimulationLimits::default()))
+        influence::with_forced_exact_cartesian(|| run(&case, SimulationLimits::default()))
     });
+    influence::reset_fast_path_telemetry();
     let actual_1t = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
         run(&case, SimulationLimits::default())
     });
+    let telemetry = influence::read_fast_path_telemetry();
+    if !CERTIFIED_LIBM_TARGET {
+        assert_eq!(telemetry.fast_plan_attempts, 0);
+    }
     let actual_2t = crate::parallelism::with_threads(NonZeroUsize::new(2).unwrap(), || {
         run(&case, SimulationLimits::default())
     });
@@ -669,7 +684,7 @@ fn assert_case_matches_exact_p1(
                         assert_eq!(
                             (pa.pressure.re.to_bits(), pa.pressure.im.to_bits()),
                             (pe.pressure.re.to_bits(), pe.pressure.im.to_bits()),
-                            "{label} ({tag}): pressure bits mismatch at source {si} cell {ci}: got={:?} exact_p1={:?}",
+                            "{label} ({tag}): pressure bits mismatch at source {si} cell {ci}: got={:?} exact={:?}",
                             pa.pressure,
                             pe.pressure
                         );
@@ -688,26 +703,26 @@ fn assert_case_matches_exact_p1(
                 assert_eq!(
                     norm(a),
                     norm(e),
-                    "{label} ({tag}): diagnostic mismatch: got={a:?} exact_p1={e:?}"
+                    "{label} ({tag}): diagnostic mismatch: got={a:?} exact={e:?}"
                 );
             }
             (a, e) => panic!(
-                "{label} ({tag}): outcome mismatch between P2 and exact P1: got={a:?} exact_p1={e:?}"
+                "{label} ({tag}): outcome mismatch between recurrence and the exact path: got={a:?} exact={e:?}"
             ),
         }
     };
 
     compare("1T", &actual_1t, &expected);
     compare("2T", &actual_2t, &expected);
-    actual_1t
+    (actual_1t, telemetry)
 }
 
-/// Regression for P2 Review #2 Finding 1: negative `fraction` in a lossy medium
+/// Negative `fraction` in a lossy medium
 /// extrapolates `delay.im > 0`, which can amplify toward `f32`/`f64` overflow
-/// boundaries (`BH0302` or `0 * Inf = NaN`). Lossy segments must take exact P1
-/// and match same-platform P1 bit-for-bit (or exact diagnostics).
+/// boundaries (`BH0302` or `0 * Inf = NaN`). Lossy segments must take the exact path
+/// and match same-platform reference bit-for-bit (or exact diagnostics).
 #[test]
-fn lossy_amplifying_projection_matches_p1_overflow_and_zero_amplitude() {
+fn lossy_amplifying_projection_matches_reference_overflow_and_zero_amplitude() {
     let loss_12 = br#"{
         "pelagic": 2, "model": "bellhop", "title": "loss-12",
         "frequency": 10000, "interpolation": "c_linear",
@@ -718,7 +733,7 @@ fn lossy_amplifying_projection_matches_p1_overflow_and_zero_amplitude() {
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [-20, 70], "step": 12, "box": {"depth": 505, "range": 180}, "selected_angle": 2},
         "attenuation": {"unit": "loss_parameter"}
     }"#;
-    let _ = assert_case_matches_exact_p1("loss-12", loss_12);
+    let _ = assert_case_matches_exact("loss-12", loss_12);
 
     let loss_29 = br#"{
         "pelagic": 2, "model": "bellhop", "title": "loss-29",
@@ -730,7 +745,7 @@ fn lossy_amplifying_projection_matches_p1_overflow_and_zero_amplitude() {
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [-20, 70], "step": 29, "box": {"depth": 505, "range": 180}, "selected_angle": 2},
         "attenuation": {"unit": "loss_parameter"}
     }"#;
-    assert!(assert_case_matches_exact_p1("loss-29", loss_29).is_ok());
+    assert!(assert_case_matches_exact("loss-29", loss_29).is_ok());
 
     let loss_zero = br#"{
         "pelagic": 2, "model": "bellhop", "title": "loss-zero",
@@ -742,7 +757,7 @@ fn lossy_amplifying_projection_matches_p1_overflow_and_zero_amplitude() {
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [-20, 70], "step": 37, "box": {"depth": 505, "range": 180}, "selected_angle": 2},
         "attenuation": {"unit": "loss_parameter"}
     }"#;
-    let p_zero = assert_case_matches_exact_p1("loss-zero", loss_zero)
+    let p_zero = assert_case_matches_exact("loss-zero", loss_zero)
         .unwrap()
         .field_sources[0]
         .samples[0]
@@ -750,15 +765,15 @@ fn lossy_amplifying_projection_matches_p1_overflow_and_zero_amplitude() {
     assert_eq!(
         (p_zero.re.to_bits(), p_zero.im.to_bits()),
         ((-0.0_f32).to_bits(), (-0.0_f32).to_bits()),
-        "loss-zero must preserve P1 zero pressure, got {p_zero:?}"
+        "loss-zero must preserve reference zero pressure, got {p_zero:?}"
     );
 }
 
-/// Regression for P2 Review #2 Finding 2: Hat hits very close to `normal_distance == radius`
+/// Hat hits very close to `normal_distance == radius`
 /// amplify 1-ULP radius differences in `(radius - normal_distance) / radius`; such cells
-/// must re-evaluate via `hat_field_exact_cold` and match P1 bit-for-bit.
+/// must re-evaluate via `exact_field_cold` and match reference bit-for-bit.
 #[test]
-fn hat_near_cutoff_edge_preserves_p1_weight_accuracy_and_overflow() {
+fn hat_near_cutoff_edge_preserves_reference_weight_accuracy_and_overflow() {
     let hat_near = br#"{
         "pelagic": 2, "model": "bellhop", "title": "hat-near",
         "frequency": 10000, "interpolation": "c_linear",
@@ -768,7 +783,7 @@ fn hat_near_cutoff_edge_preserves_p1_weight_accuracy_and_overflow() {
         "receivers": {"depth": [1.5218534463462476], "range": [29.9]},
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [0, 1], "step": 32, "box": {"depth": 100, "range": 100}, "selected_angle": 1}
     }"#;
-    assert!(assert_case_matches_exact_p1("hat-near", hat_near).is_ok());
+    assert!(assert_case_matches_exact("hat-near", hat_near).is_ok());
 
     // Uniform 12-depth coherent variant (`depth_count >= 12` inside the beam window)
     // enters the certified fast path and delegates the near-edge cell via cold fallback.
@@ -801,13 +816,13 @@ fn hat_near_cutoff_edge_preserves_p1_weight_accuracy_and_overflow() {
     })
     .unwrap();
     let near_telemetry = influence::read_fast_path_telemetry();
-    assert!(
+    assert_eq!(
         near_telemetry.certified_field_hits >= 10 && near_telemetry.cold_rounding_hits >= 1,
+        CERTIFIED_LIBM_TARGET,
         "hat-near-coherent-12 must certify interior hits and trigger cold fallback at edge, got {near_telemetry:?}"
     );
     assert!(
-        assert_case_matches_exact_p1("hat-near-coherent-12", hat_near_multi_json.as_bytes())
-            .is_ok()
+        assert_case_matches_exact("hat-near-coherent-12", hat_near_multi_json.as_bytes()).is_ok()
     );
 
     let hat_overflow = br#"{
@@ -819,7 +834,7 @@ fn hat_near_cutoff_edge_preserves_p1_weight_accuracy_and_overflow() {
         "receivers": {"depth": [1.5218534463462476], "range": [29.9]},
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [0, 1], "step": 32, "box": {"depth": 100, "range": 100}, "selected_angle": 1}
     }"#;
-    assert!(assert_case_matches_exact_p1("hat-overflow", hat_overflow).is_ok());
+    assert!(assert_case_matches_exact("hat-overflow", hat_overflow).is_ok());
 
     let hat_unit_scaled = br#"{
         "pelagic": 2, "model": "bellhop", "title": "hat-unit-scaled",
@@ -830,14 +845,14 @@ fn hat_near_cutoff_edge_preserves_p1_weight_accuracy_and_overflow() {
         "receivers": {"depth": [2.3221640721836054e-05], "range": [0.00045623779296875]},
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [0, 1], "step": 0.00048828125, "box": {"depth": 0.00152587890625, "range": 0.00152587890625}, "selected_angle": 1}
     }"#;
-    assert!(assert_case_matches_exact_p1("hat-unit-scaled", hat_unit_scaled).is_ok());
+    assert!(assert_case_matches_exact("hat-unit-scaled", hat_unit_scaled).is_ok());
 }
 
-/// Regression for P2 Review #2 Finding 3: near-focus windows where `|q|` stays
+/// Near-focus windows where `|q|` stays
 /// non-zero and same-sign but loses precision through cancellation must fall back
-/// to exact P1 so amplitudes do not drift.
+/// to the exact path so amplitudes do not drift.
 #[test]
-fn near_focus_small_q_preserves_p1_amplitude_accuracy() {
+fn near_focus_small_q_preserves_reference_amplitude_accuracy() {
     let focus_hat = br#"{
         "pelagic": 2, "model": "bellhop", "title": "focus-hat",
         "frequency": 500.0, "interpolation": "pchip",
@@ -847,7 +862,7 @@ fn near_focus_small_q_preserves_p1_amplitude_accuracy() {
         "receivers": {"depth": [64], "range": [870.3518068298474]},
         "bellhop": {"run": "coherent", "beam": "geometric_hat_cartesian", "angles": [0, 1], "step": 12.0, "box": {"depth": 128, "range": 1100}, "selected_angle": 1}
     }"#;
-    assert!(assert_case_matches_exact_p1("focus-hat", focus_hat).is_ok());
+    assert!(assert_case_matches_exact("focus-hat", focus_hat).is_ok());
 
     let q_small = br#"{
         "pelagic": 2, "model": "bellhop", "title": "q-small",
@@ -858,7 +873,7 @@ fn near_focus_small_q_preserves_p1_amplitude_accuracy() {
         "receivers": {"depth": [1.9002275672137063], "range": [16.758987022957772]},
         "bellhop": {"run": "coherent", "beam": "geometric_gaussian_cartesian", "angles": [70, 75], "step": 49, "box": {"depth": 505, "range": 40.22156885509865}, "selected_angle": 1}
     }"#;
-    assert!(assert_case_matches_exact_p1("q-small", q_small).is_ok());
+    assert!(assert_case_matches_exact("q-small", q_small).is_ok());
 
     let q_small_unit = br#"{
         "pelagic": 2, "model": "bellhop", "title": "q-small-unit",
@@ -869,16 +884,16 @@ fn near_focus_small_q_preserves_p1_amplitude_accuracy() {
         "receivers": {"depth": [1.9002275672137063], "range": [16.758987022957772]},
         "bellhop": {"run": "coherent", "beam": "geometric_gaussian_cartesian", "angles": [70, 75], "step": 49, "box": {"depth": 505, "range": 40.22156885509865}, "selected_angle": 1}
     }"#;
-    assert!(assert_case_matches_exact_p1("q-small-unit", q_small_unit).is_ok());
+    assert!(assert_case_matches_exact("q-small-unit", q_small_unit).is_ok());
 }
 
-/// Regression for P2 Review #3 Finding 1: multi-ray accumulation and extreme
+/// Multi-ray accumulation and extreme
 /// post-scaling near `f32::MAX` must not flip between finite pressure and `BH0302`
 /// in either direction (`certified_f32` enforces bit-identical per-ray `Complex32`).
 #[test]
-fn multi_ray_f32_overflow_boundary_preserves_p1_outcome() {
-    let mixed_p2err = br#"{
-        "pelagic": 2, "model": "bellhop", "title": "mixed-intensity-p2err",
+fn multi_ray_f32_overflow_boundary_preserves_reference_outcome() {
+    let mixed_above = br#"{
+        "pelagic": 2, "model": "bellhop", "title": "mixed-intensity-above",
         "frequency": 3456, "interpolation": "c_linear",
         "media": [{"to": 100.0, "ssp": [[0.0, 1500], [100.0, 1500]], "mesh": 2}],
         "surface": "vacuum", "bottom": "rigid",
@@ -886,10 +901,10 @@ fn multi_ray_f32_overflow_boundary_preserves_p1_outcome() {
         "receivers": {"depth": [50.0], "range": [1.0]},
         "bellhop": {"run": "incoherent", "beam": "geometric_gaussian_cartesian", "angles": [0.0, 11.0, 22.0], "step": 3.1, "box": {"depth": 100.0, "range": 4.65}}
     }"#;
-    let _ = assert_case_matches_exact_p1("mixed-intensity-p2err", mixed_p2err);
+    let _ = assert_case_matches_exact("mixed-intensity-above", mixed_above);
 
-    let mixed_p1err = br#"{
-        "pelagic": 2, "model": "bellhop", "title": "mixed-intensity-p1err",
+    let mixed_below = br#"{
+        "pelagic": 2, "model": "bellhop", "title": "mixed-intensity-below",
         "frequency": 1000, "interpolation": "c_linear",
         "media": [{"to": 100.0, "ssp": [[0.0, 1500], [100.0, 1500]], "mesh": 2}],
         "surface": "vacuum", "bottom": "rigid",
@@ -897,7 +912,7 @@ fn multi_ray_f32_overflow_boundary_preserves_p1_outcome() {
         "receivers": {"depth": [49.97], "range": [1.0]},
         "bellhop": {"run": "incoherent", "beam": "geometric_gaussian_cartesian", "angles": [0.0, 13.0, 26.0], "step": 3.1, "box": {"depth": 100.0, "range": 4.65}}
     }"#;
-    let _ = assert_case_matches_exact_p1("mixed-intensity-p1err", mixed_p1err);
+    let _ = assert_case_matches_exact("mixed-intensity-below", mixed_below);
 
     let mixed_overflow = br#"{
         "pelagic": 2, "model": "bellhop", "title": "mixed-overflow",
@@ -908,7 +923,7 @@ fn multi_ray_f32_overflow_boundary_preserves_p1_outcome() {
         "receivers": {"depth": [5.99534287967969e-29], "range": [3.1554436208840472e-30]},
         "bellhop": {"run": "coherent", "beam": "geometric_gaussian_cartesian", "angles": [0.0, 10.0, 20.0], "step": 9.781875224740547e-30, "box": {"depth": 3.155443620884047e-28, "range": 1.467281283711082e-29}}
     }"#;
-    let _ = assert_case_matches_exact_p1("mixed-overflow", mixed_overflow);
+    let _ = assert_case_matches_exact("mixed-overflow", mixed_overflow);
 
     let only_scale = br#"{
         "pelagic": 2, "model": "bellhop", "title": "only-scale",
@@ -919,7 +934,7 @@ fn multi_ray_f32_overflow_boundary_preserves_p1_outcome() {
         "receivers": {"depth": [50.91], "range": [1.0195788231247695e-56]},
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [32.0, 77.0], "step": 3.1, "box": {"depth": 100.0, "range": 4.65}, "selected_angle": 2}
     }"#;
-    let _ = assert_case_matches_exact_p1("only-scale", only_scale);
+    let _ = assert_case_matches_exact("only-scale", only_scale);
 
     let only_max = br#"{
         "pelagic": 2, "model": "bellhop", "title": "only-max",
@@ -930,13 +945,13 @@ fn multi_ray_f32_overflow_boundary_preserves_p1_outcome() {
         "receivers": {"depth": [51.1], "range": [1.0]},
         "bellhop": {"run": "coherent", "beam": "geometric_gaussian_cartesian", "angles": [0.0, 60.0], "step": 3.1, "box": {"depth": 100.0, "range": 4.65}, "selected_angle": 1}
     }"#;
-    let _ = assert_case_matches_exact_p1("only-max", only_max);
+    let _ = assert_case_matches_exact("only-max", only_max);
 }
 
-/// Regression for P2 Review #3 Finding 2: coherent destructive-interference nulls
-/// must match same-platform exact P1 bit-for-bit without 1-ULP amplification.
+/// Coherent destructive-interference nulls
+/// must match the same-platform exact path bit-for-bit without 1-ULP amplification.
 #[test]
-fn coherent_null_cases_match_exact_p1_bits() {
+fn coherent_null_cases_match_exact_bits() {
     let null_near = br#"{
         "pelagic": 2, "model": "bellhop", "title": "null-near-f32",
         "frequency": 68009.39070371243, "interpolation": "c_linear",
@@ -946,7 +961,7 @@ fn coherent_null_cases_match_exact_p1_bits() {
         "receivers": {"depth": [0.5161216949411856], "range": [0.16]},
         "bellhop": {"run": "coherent", "beam": "geometric_hat_cartesian", "angles": [-20.0, 20.0], "step": 0.33, "box": {"depth": 1.0, "range": 0.495}}
     }"#;
-    assert!(assert_case_matches_exact_p1("null-near-f32", null_near).is_ok());
+    assert!(assert_case_matches_exact("null-near-f32", null_near).is_ok());
 
     let null_exact = br#"{
         "pelagic": 2, "model": "bellhop", "title": "null-f32",
@@ -957,13 +972,13 @@ fn coherent_null_cases_match_exact_p1_bits() {
         "receivers": {"depth": [0.5161216949411856], "range": [0.16]},
         "bellhop": {"run": "coherent", "beam": "geometric_hat_cartesian", "angles": [-20.0, 20.0], "step": 0.33, "box": {"depth": 1.0, "range": 0.495}}
     }"#;
-    assert!(assert_case_matches_exact_p1("null-f32", null_exact).is_ok());
+    assert!(assert_case_matches_exact("null-f32", null_exact).is_ok());
 }
 
-/// Regression for P2 Review #3 Finding 3: lossy `f32` subnormal midpoints (`2^-150`)
-/// must match same-platform exact P1 bit-for-bit.
+/// Lossy `f32` subnormal midpoints (`2^-150`)
+/// must match the same-platform exact path bit-for-bit.
 #[test]
-fn lossy_subnormal_midpoint_cases_match_exact_p1_bits() {
+fn lossy_subnormal_midpoint_cases_match_exact_bits() {
     let under_normal = br#"{
         "pelagic": 2, "model": "bellhop", "title": "under-normal",
         "frequency": 30521.825250201957, "interpolation": "c_linear",
@@ -974,7 +989,7 @@ fn lossy_subnormal_midpoint_cases_match_exact_p1_bits() {
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [10.0, 30.0], "step": 3.1, "box": {"depth": 100.0, "range": 4.65}, "selected_angle": 1},
         "attenuation": {"unit": "loss_parameter"}
     }"#;
-    assert!(assert_case_matches_exact_p1("under-normal", under_normal).is_ok());
+    assert!(assert_case_matches_exact("under-normal", under_normal).is_ok());
 
     let under_sym = br#"{
         "pelagic": 2, "model": "bellhop", "title": "under-symmetric",
@@ -986,15 +1001,15 @@ fn lossy_subnormal_midpoint_cases_match_exact_p1_bits() {
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [-8.0, 8.0], "step": 3.1000000000000003e-30, "box": {"depth": 1.0000000000000001e-28, "range": 4.650000000000001e-30}},
         "attenuation": {"unit": "loss_parameter"}
     }"#;
-    assert!(assert_case_matches_exact_p1("under-symmetric", under_sym).is_ok());
+    assert!(assert_case_matches_exact("under-symmetric", under_sym).is_ok());
 }
 
-/// Regression for P2 Review #4 Blocker #1: when `projection * fl(1 / segment_length)`
-/// stays finite (`f64::MAX`) while P1's `projection / segment_length` overflows to
+/// When `projection * fl(1 / segment_length)`
+/// stays finite (`f64::MAX`) while the exact path's `projection / segment_length` overflows to
 /// `+Inf` (producing `Inf * 0.0 = NaN` -> `BH0302`), the fast plan must reject
-/// near-overflow fractions and preserve P1's `BH0302` diagnostic on 1T and 2T.
+/// near-overflow fractions and preserve the exact path's `BH0302` diagnostic on 1T and 2T.
 #[test]
-fn projection_division_overflow_preserves_p1_bh0302() {
+fn projection_division_overflow_preserves_reference_bh0302() {
     let public_two = br#"{
         "pelagic": 2, "model": "bellhop", "title": "division-boundary",
         "frequency": 100, "interpolation": "c_linear",
@@ -1004,13 +1019,13 @@ fn projection_division_overflow_preserves_p1_bh0302() {
         "receivers": {"depth": [2.7458274935418714e+306], "range": [0.4176723118705888]},
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [75.0, 85], "step": 0.0142, "box": {"depth": 2.66, "range": 0.9}}
     }"#;
-    let report = assert_case_matches_exact_p1("division-boundary", public_two).unwrap_err();
+    let report = assert_case_matches_exact("division-boundary", public_two).unwrap_err();
     assert!(
         report
             .diagnostics()
             .iter()
             .any(|d| d.code == "BH0302" && d.field.as_deref() == Some("pressure_field")),
-        "division-boundary must preserve P1 BH0302 on pressure_field, got {report:?}"
+        "division-boundary must preserve reference BH0302 on pressure_field, got {report:?}"
     );
 
     // Multi-depth incoherent variant verifies exact-kernel multi-depth parity
@@ -1025,23 +1040,23 @@ fn projection_division_overflow_preserves_p1_bh0302() {
         "bellhop": {"run": "incoherent", "beam": "geometric_hat_cartesian", "angles": [75.0, 85], "step": 0.0142, "box": {"depth": 2.66, "range": 0.9}}
     }"#;
     let report_multi =
-        assert_case_matches_exact_p1("division-boundary-multi", public_two_multi).unwrap_err();
+        assert_case_matches_exact("division-boundary-multi", public_two_multi).unwrap_err();
     assert!(
         report_multi
             .diagnostics()
             .iter()
             .any(|d| d.code == "BH0302" && d.field.as_deref() == Some("pressure_field")),
-        "division-boundary-multi must preserve P1 BH0302 on pressure_field, got {report_multi:?}"
+        "division-boundary-multi must preserve reference BH0302 on pressure_field, got {report_multi:?}"
     );
 }
 
-/// Regression for P2 Review #7: a wavelength-aligned horizontal ray (15 kHz,
+/// A wavelength-aligned horizontal ray (15 kHz,
 /// `0°` launch angle, 1.0 m = 10 wavelengths range spacing) has `sin(phase) ≈ 0`
 /// across all depths in the window. Adaptive bailout must cap repeated cold
 /// rounding fallbacks while keeping the angled ray (`5°`) accelerated and
-/// preserving exact bit-identity with P1.
+/// preserving exact bit-identity with reference.
 #[test]
-fn wavelength_aligned_horizontal_ray_bails_out_and_matches_exact_p1() {
+fn wavelength_aligned_horizontal_ray_bails_out_and_matches_exact() {
     for beam in ["geometric_gaussian_cartesian", "geometric_hat_cartesian"] {
         let zero_only_json = format!(
             r#"{{
@@ -1063,11 +1078,12 @@ fn wavelength_aligned_horizontal_ray_bails_out_and_matches_exact_p1() {
         })
         .unwrap();
         let tel_zero = influence::read_fast_path_telemetry();
-        assert!(
+        assert_eq!(
             tel_zero.cold_rounding_hits > 0 && tel_zero.cold_rounding_hits <= 16,
+            CERTIFIED_LIBM_TARGET,
             "{beam}: adaptive bailout must trigger and cap cold_rounding_hits on 0-deg ray, got {tel_zero:?}"
         );
-        assert!(assert_case_matches_exact_p1(beam, zero_only_json.as_bytes()).is_ok());
+        assert!(assert_case_matches_exact(beam, zero_only_json.as_bytes()).is_ok());
 
         let two_ray_json = format!(
             r#"{{
@@ -1089,24 +1105,25 @@ fn wavelength_aligned_horizontal_ray_bails_out_and_matches_exact_p1() {
         })
         .unwrap();
         let tel_two = influence::read_fast_path_telemetry();
-        assert!(
+        assert_eq!(
             tel_two.certified_field_hits >= 1_000,
+            CERTIFIED_LIBM_TARGET,
             "{beam}: angled ray must still use certified fast path, got {tel_two:?}"
         );
         assert!(
             tel_two.cold_rounding_hits * 20 <= tel_two.certified_field_hits,
             "{beam}: 0-deg ray bailout must keep cold_rounding_hits small relative to certified hits, got {tel_two:?}"
         );
-        assert!(assert_case_matches_exact_p1(beam, two_ray_json.as_bytes()).is_ok());
+        assert!(assert_case_matches_exact(beam, two_ray_json.as_bytes()).is_ok());
     }
 }
 
-/// Regression for P2 Review #8: a single uncertified bailout (`bail_score == 2`)
+/// A single uncertified bailout (`bail_score == 2`)
 /// before a boundary reflection must reset to `0` at the reflection so a single
 /// post-reflection cold window does not accumulate to `4` and disable fast
 /// certification for the entire post-reflection ray leg.
 #[test]
-fn boundary_reflection_resets_partial_bail_score_and_matches_exact_p1() {
+fn boundary_reflection_resets_partial_bail_score_and_matches_exact() {
     let launch_deg = 4.0_f64.atan2(3.0).to_degrees();
     let mut ranges = vec![35.0_f64, 40.0];
     ranges.extend((0..128).map(|i| 40.36 + 0.004 * f64::from(i)));
@@ -1136,812 +1153,275 @@ fn boundary_reflection_resets_partial_bail_score_and_matches_exact_p1() {
         })
         .unwrap();
         let tel = influence::read_fast_path_telemetry();
-        assert!(
+        assert_eq!(
             tel.certified_field_hits >= 1_000,
+            CERTIFIED_LIBM_TARGET,
             "{beam}: post-reflection leg must stay on certified fast path after partial pre-reflection bail, got {tel:?}"
         );
-        assert!(assert_case_matches_exact_p1(beam, json.as_bytes()).is_ok());
+        assert!(assert_case_matches_exact(beam, json.as_bytes()).is_ok());
     }
 }
 
-/// Regression for P2 Reviews #9–#10:
-/// - A narrow 61-angle steep Hat fan (`steep-h61`) on 12 depths must route
-///   to the lean exact kernel (`0` fast hits) even when the tracing box
-///   extends far beyond the receiver range span (`box.range = 8000 m` vs
-///   receivers `0..1000 m`).
-/// - A wider 7-angle steep Hat fan (`steep-h`) on 12 depths and a thin
-///   32-depth steep Hat fan (`steep-h-thin32`) must stay on the certified
-///   fast path (`certified_field_hits > 0`), and all cases remain
-///   bit-identical to exact P1.
-#[test]
-fn narrow_steep_hat_fan_skips_fast_path_while_wide_steep_hat_accelerates() {
-    for (label, box_range) in [("steep-h61-box1100", 1100.0), ("steep-h61-box8000", 8000.0)] {
-        let narrow_json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "{label}",
-            "frequency": 1000.0, "interpolation": "c_linear",
-            "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": 12}}, "range": {{"from": 0.0, "to": 1.0, "count": 1001, "unit": "km"}}}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": {box_range}}}}}
-        }}"#
-        );
-        let narrow_case = crate::json::load_case_document(narrow_json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&narrow_case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel_narrow = influence::read_fast_path_telemetry();
-        assert_eq!(
-            tel_narrow.certified_field_hits
-                + tel_narrow.cold_rounding_hits
-                + tel_narrow.cold_boundary_hits,
-            0,
-            "{label}: narrow 61-angle steep Hat fan must be routed to exact P1 at ray entry, got {tel_narrow:?}"
-        );
-        assert!(assert_case_matches_exact_p1(label, narrow_json.as_bytes()).is_ok());
-    }
+// Exercise observable routing (actual certified hits, not the score or tier
+// of a particular implementation) and compare *every* cell to scalar evaluation.
+use serde_json::{Value, json};
 
-    let wide_json = br#"{
-        "pelagic": 2, "model": "bellhop", "title": "steep-h7-wide",
-        "frequency": 1000.0, "interpolation": "c_linear",
-        "media": [{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}],
-        "surface": "vacuum", "bottom": "rigid",
-        "source": {"depth": [50.0]},
-        "receivers": {"depth": {"from": 0.5, "to": 99.5, "count": 12}, "range": {"from": 0.0, "to": 1.0, "count": 1001, "unit": "km"}},
-        "bellhop": {"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {"from": 70.0, "to": 71.0, "count": 7}, "step": 10.0, "box": {"depth": 110.0, "range": 1100.0}}
-    }"#;
-    let wide_case = crate::json::load_case_document(wide_json.as_slice())
-        .unwrap()
-        .value;
-    influence::reset_fast_path_telemetry();
-    let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        run(&wide_case, SimulationLimits::default())
-    })
-    .unwrap();
-    let tel_wide = influence::read_fast_path_telemetry();
-    assert!(
-        tel_wide.certified_field_hits >= 1_000,
-        "wider 7-angle steep Hat fan must stay on certified fast path, got {tel_wide:?}"
-    );
-    assert!(assert_case_matches_exact_p1("steep-h7-wide", wide_json).is_ok());
-
-    let thin32_json = br#"{
-        "pelagic": 2, "model": "bellhop", "title": "steep-h-thin32",
-        "frequency": 1000.0, "interpolation": "c_linear",
-        "media": [{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}],
-        "surface": "vacuum", "bottom": "rigid",
-        "source": {"depth": [50.0]},
-        "receivers": {"depth": {"from": 0.5, "to": 99.5, "count": 32}, "range": {"from": 0.0, "to": 1.0, "count": 1001, "unit": "km"}},
-        "bellhop": {"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {"from": 70.0, "to": 70.02, "count": 7}, "step": 10.0, "box": {"depth": 110.0, "range": 1100.0}}
-    }"#;
-    let thin32_case = crate::json::load_case_document(thin32_json.as_slice())
-        .unwrap()
-        .value;
-    influence::reset_fast_path_telemetry();
-    let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        run(&thin32_case, SimulationLimits::default())
-    })
-    .unwrap();
-    let tel_thin32 = influence::read_fast_path_telemetry();
-    assert!(
-        tel_thin32.certified_field_hits >= 100,
-        "32-depth steep Hat fan must keep certified fast path for long-window fdiv savings, got {tel_thin32:?}"
-    );
-    assert!(assert_case_matches_exact_p1("steep-h-thin32", thin32_json).is_ok());
+fn axis(from: f64, to: f64, count: usize) -> Value {
+    json!({"from":from,"to":to,"count":count})
 }
 
-/// Regression for P2 Review #11:
-/// - Appending a real far receiver (`7800 m`) to a dense near-range 12-depth
-///   narrow steep Hat grid (`0..1000 m`) lets the ray enter `FAST_FIELD` for
-///   the wide far station, while segment setup skips `step_phasor` on all
-///   narrow near-range segments (`certified_field_hits` stays small and
-///   non-zero instead of running fast plans on near ranges).
-/// - A 64-depth grid with short `12..15`-depth diagonal windows
-///   (`diag-local64`, `step = 30 m`) skips fast plans (`0` fast hits),
-///   whereas long 64-depth diagonal windows (`diag-orig64`, `step = 150 m`)
-///   still accelerate (`>= 1000` certified hits).
-#[test]
-fn segment_hit_width_guards_far_station_and_local_diagonal_windows() {
-    let mut ranges: Vec<f64> = (0..=1000).map(f64::from).collect();
-    ranges.push(7800.0);
-    let ranges_json = ranges
+fn survey(nz: usize, ranges: Value) -> Value {
+    let mut doc = json!({"pelagic":2,"model":"bellhop","title":"Cartesian survey","frequency":1000.0,
+        "interpolation":"c_linear","media":[{"to":100.0,"ssp":[[0.0,1500.0],[100.0,1500.0]],"mesh":2}],
+        "surface":"vacuum","bottom":"rigid","source":{"depth":[50.0]},
+        "receivers":{"depth":axis(0.5,99.5,nz)},
+        "bellhop":{"run":"coherent","beam":"geometric_hat_cartesian","angles":axis(70.0,71.0,61),
+        "step":10.0,"box":{"depth":110.0,"range":1100.0}}});
+    doc["receivers"]["range"] = ranges;
+    doc
+}
+
+fn checked_survey(doc: &Value) -> (Vec<(u32, u32)>, usize) {
+    let (result, telemetry) = compare_cartesian_paths("survey", &serde_json::to_vec(doc).unwrap());
+    let result = result.unwrap();
+    let bits = result.field_sources[0]
+        .samples
         .iter()
-        .map(|r| format!("{r:.1}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let plus1_json = format!(
-        r#"{{
-        "pelagic": 2, "model": "bellhop", "title": "steep-h61-box8000-plus1",
-        "frequency": 1000.0, "interpolation": "c_linear",
-        "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-        "surface": "vacuum", "bottom": "rigid",
-        "source": {{"depth": [50.0]}},
-        "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": 12}}, "range": [{ranges_json}]}},
-        "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": 8000.0}}}}
-    }}"#
-    );
-    let plus1_case = crate::json::load_case_document(plus1_json.as_bytes())
-        .unwrap()
-        .value;
-    influence::reset_fast_path_telemetry();
-    let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        run(&plus1_case, SimulationLimits::default())
-    })
-    .unwrap();
-    let tel_plus1 = influence::read_fast_path_telemetry();
-    let total_fast = tel_plus1.certified_field_hits
-        + tel_plus1.cold_rounding_hits
-        + tel_plus1.cold_boundary_hits;
-    assert!(
-        tel_plus1.certified_field_hits > 0 && total_fast <= 2_000,
-        "far station should certify while narrow near-range segments stay on exact P1, got {tel_plus1:?}"
-    );
-    assert!(assert_case_matches_exact_p1("steep-h61-box8000-plus1", plus1_json.as_bytes()).is_ok());
-
-    let local64_json = br#"{
-        "pelagic": 2, "model": "bellhop", "title": "diag-local64",
-        "frequency": 1000.0, "interpolation": "c_linear",
-        "media": [{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}],
-        "surface": "vacuum", "bottom": "rigid",
-        "source": {"depth": [50.0]},
-        "receivers": {"depth": {"from": 0.5, "to": 99.5, "count": 64}, "range": {"from": 0.0, "to": 1.0, "count": 1001, "unit": "km"}},
-        "bellhop": {"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {"from": 44.0, "to": 45.0, "count": 61}, "step": 30.0, "box": {"depth": 110.0, "range": 1100.0}}
-    }"#;
-    let local64_case = crate::json::load_case_document(local64_json.as_slice())
-        .unwrap()
-        .value;
-    influence::reset_fast_path_telemetry();
-    let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        run(&local64_case, SimulationLimits::default())
-    })
-    .unwrap();
-    let tel_local64 = influence::read_fast_path_telemetry();
-    assert_eq!(
-        tel_local64.fast_field_rays, 0,
-        "short 12-15 depth local diagonal windows on 64-depth grid must skip FAST_FIELD at ray entry, got {tel_local64:?}"
-    );
-    assert!(assert_case_matches_exact_p1("diag-local64", local64_json).is_ok());
-
-    let orig64_json = br#"{
-        "pelagic": 2, "model": "bellhop", "title": "diag-orig64",
-        "frequency": 1000.0, "interpolation": "c_linear",
-        "media": [{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}],
-        "surface": "vacuum", "bottom": "rigid",
-        "source": {"depth": [50.0]},
-        "receivers": {"depth": {"from": 0.5, "to": 99.5, "count": 64}, "range": {"from": 0.0, "to": 1.0, "count": 1001, "unit": "km"}},
-        "bellhop": {"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {"from": 44.0, "to": 45.0, "count": 61}, "step": 150.0, "box": {"depth": 110.0, "range": 1100.0}}
-    }"#;
-    let orig64_case = crate::json::load_case_document(orig64_json.as_slice())
-        .unwrap()
-        .value;
-    influence::reset_fast_path_telemetry();
-    let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-        run(&orig64_case, SimulationLimits::default())
-    })
-    .unwrap();
-    let tel_orig64 = influence::read_fast_path_telemetry();
-    assert!(
-        tel_orig64.fast_field_rays == 61 && tel_orig64.certified_field_hits >= 1_000,
-        "long 64-depth diagonal windows must stay on certified fast path, got {tel_orig64:?}"
-    );
-    assert!(assert_case_matches_exact_p1("diag-orig64", orig64_json).is_ok());
+        .map(|s| (s.pressure.re.to_bits(), s.pressure.im.to_bits()))
+        .collect();
+    (bits, telemetry.certified_field_hits)
 }
 
-/// Regression for P2 Review #12: mid-depth Hat fans (`26` depths) flip
-/// optimal routing with local receiver-range density — sparse (`251`) and
-/// medium (`1001`) ranges stay on exact P1 (`fast_field_rays == 0`), while
-/// dense (`10001`) ranges amortize segment setup and keep full fast plans.
 #[test]
-fn mid_depth_hat_fan_routes_by_local_range_density() {
-    for (range_count, expect_fast) in [(251_usize, false), (1001, false), (10_001, true)] {
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "fan26-r{range_count}",
-            "frequency": 1000.0, "interpolation": "c_linear",
-            "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": 26}}, "range": {{"from": 0.0, "to": 1.0, "count": {range_count}, "unit": "km"}}}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": 1100.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        if expect_fast {
-            assert!(
-                tel.fast_field_rays == 61 && tel.certified_field_hits >= 100_000,
-                "fan26-r{range_count}: dense ranges must stay on certified fast path, got {tel:?}"
-            );
-        } else {
-            assert_eq!(
-                tel.fast_field_rays, 0,
-                "fan26-r{range_count}: sparse/medium ranges must stay on exact P1 at ray entry, got {tel:?}"
-            );
-        }
-        assert!(
-            assert_case_matches_exact_p1(&format!("fan26-r{range_count}"), json.as_bytes()).is_ok()
-        );
-    }
-}
-
-/// Regression for P2 Review #13:
-/// - Inserting an isolated 8-range dense cluster (`997.00..997.63 m` or
-///   `1.00..1.63 m`) into a sparse 32-depth × 251-range steep Hat grid
-///   must not route the whole ray into `FAST_FIELD` (`fast_field_rays == 0`).
-/// - A uniform 32-depth × 351-range grid (at most 2 ranges per segment)
-///   stays on exact P1 (`fast_field_rays == 0`), while 32-depth × 1001
-///   ranges (`>= 3` ranges per segment) uses the fast path
-///   (`fast_field_rays == 61`). All cases match exact P1 bit-for-bit.
-#[test]
-fn sparse_grid_with_isolated_dense_cluster_stays_on_exact_p1() {
-    for (label, cluster_start) in [("far-cluster", 997.0_f64), ("near-cluster", 1.0_f64)] {
-        let mut ranges: Vec<f64> = (0..=250).map(|i| 4.0 * f64::from(i)).collect();
-        ranges.extend((0..8).map(|i| cluster_start + 0.09 * f64::from(i)));
-        ranges.sort_by(f64::total_cmp);
-        let ranges_json = ranges
-            .iter()
-            .map(|r| format!("{r:.6}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "fan32-251-{label}",
-            "frequency": 1000.0, "interpolation": "c_linear",
-            "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": 32}}, "range": [{ranges_json}]}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": 1100.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
+fn dense_columns_amortize_narrow_24_depth_beams() {
+    let mut doc = survey(24, axis(800.25, 1000.25, 801));
+    doc["receivers"]["depth"] = axis(3.0, 95.0, 24);
+    for (beam, frequency, end_angle) in [("hat", 925, 68.2), ("gaussian", 9200, 67.4)] {
+        doc["frequency"] = json!(frequency);
+        doc["bellhop"]["beam"] = json!(format!("geometric_{beam}_cartesian"));
+        doc["bellhop"]["angles"] = axis(67.0, end_angle, 101);
+        doc["bellhop"]["step"] = json!(11);
+        let (result, t) = compare_cartesian_paths(beam, &serde_json::to_vec(&doc).unwrap());
+        result.unwrap();
         assert_eq!(
-            tel.fast_field_rays, 0,
-            "fan32-251-{label}: isolated 8-range cluster on sparse grid must stay on exact P1, got {tel:?}"
-        );
-        assert!(
-            assert_case_matches_exact_p1(&format!("fan32-251-{label}"), json.as_bytes()).is_ok()
+            t.fast_plan_attempts > 0 && t.certified_field_hits >= 10_000,
+            CERTIFIED_LIBM_TARGET,
+            "dense {beam}: {t:?}"
         );
     }
-
-    for (range_count, expect_fast) in [(351_usize, false), (1001, true)] {
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "fan32-r{range_count}",
-            "frequency": 1000.0, "interpolation": "c_linear",
-            "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": 32}}, "range": {{"from": 0.0, "to": 1.0, "count": {range_count}, "unit": "km"}}}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": 1100.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        if expect_fast {
-            assert_eq!(
-                tel.fast_field_rays, 61,
-                "fan32-r{range_count}: >=3 ranges/segment must use certified fast path, got {tel:?}"
-            );
-        } else {
-            assert_eq!(
-                tel.fast_field_rays, 0,
-                "fan32-r{range_count}: <=2 ranges/segment must stay on exact P1, got {tel:?}"
-            );
-        }
-        assert!(
-            assert_case_matches_exact_p1(&format!("fan32-r{range_count}"), json.as_bytes()).is_ok()
+    // Medium-width 14- and 20-depth dense Gaussians (< 4 projected steps) still amortize setup.
+    doc["media"][0] = json!({"to":110,"ssp":[[0,1500],[110,1500]],"mesh":2});
+    doc["source"]["depth"] = json!([55.0]);
+    doc["bellhop"]["box"]["depth"] = json!(111);
+    doc["bellhop"]["beam"] = json!("geometric_gaussian_cartesian");
+    doc["bellhop"]["angles"] = axis(67.0, 67.4, 101);
+    doc["bellhop"]["step"] = json!(28);
+    for (label, frequency, z1, nz, nr) in [
+        ("dense gaussian 20", 6400, 79.0, 20, 801),
+        ("dense gaussian 14", 3575, 107.0, 14, 801),
+    ] {
+        doc["frequency"] = json!(frequency);
+        doc["receivers"]["depth"] = axis(3.0, z1, nz);
+        doc["receivers"]["range"] = axis(800.25, 900.25, nr);
+        let (result, t) = compare_cartesian_paths(label, &serde_json::to_vec(&doc).unwrap());
+        result.unwrap();
+        assert_eq!(
+            t.fast_plan_attempts > 0 && t.certified_field_hits >= 10_000,
+            CERTIFIED_LIBM_TARGET,
+            "{label}: {t:?}"
         );
     }
 }
 
-/// Regression for P2 Review #14:
-/// - Adding a sparse station (`0 m` or `100 m`) ahead of a dense `800..1000 m`
-///   survey band (`2001` ranges) leaves empty range gaps uncounted in the
-///   narrow-beam denominator, keeping all 61 rays on `FAST_FIELD` with
-///   bit-identical pressures across all original survey stations.
-/// - A dense band (`980..998 m`, `1001` stations) dominating a `251`-station
-///   sparse grid (~80% of active ranges) routes all 61 rays to `FAST_FIELD`
-///   rather than capping dense segments at 8 ranges.
-/// - A dense prefix or suffix (`96` or `250` stations on top of `251` sparse
-///   stations, `< 75%` of active ranges) stays symmetrically on exact P1
-///   (`fast_field_rays == 0`), and every case matches exact P1 bit-for-bit.
 #[test]
-fn narrow_ray_entry_routes_by_whole_ray_active_range_share() {
-    let run_fan = |title: &str, depth_count: usize, ranges: &[f64]| {
-        let ranges_json = ranges
-            .iter()
-            .map(|r| format!("{r:.6}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "{title}",
-            "frequency": 1000.0, "interpolation": "c_linear",
-            "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": {depth_count}}}, "range": [{ranges_json}]}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": 1100.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let result = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        assert!(
-            assert_case_matches_exact_p1(title, json.as_bytes()).is_ok(),
-            "{title}: must match exact P1 bit-for-bit"
-        );
-        (tel, result)
-    };
-
-    // 1. Dense survey band (`800..1000 m`, 2001 ranges) alone and with a
-    //    single leading station at `0 m` or `100 m` separated by empty gaps.
-    let survey: Vec<f64> = (0..=2000).map(|i| 800.0 + 0.1 * f64::from(i)).collect();
-    let (tel_only, res_only) = run_fan("z32-survey-only", 32, &survey);
-    assert!(
-        tel_only.fast_field_rays == 61 && tel_only.certified_field_hits >= 100_000,
-        "z32-survey-only must route all 61 rays to FAST_FIELD, got {tel_only:?}"
+fn short_arrays_use_recurrence_for_wide_beams_or_amortized_columns() {
+    let mut doc = survey(12, axis(0.0, 1000.0, 1001));
+    for box_end in [1100.0, 8000.0] {
+        doc["bellhop"]["box"]["range"] = json!(box_end);
+        assert_eq!(checked_survey(&doc).1, 0, "thin beam over twelve depths");
+    }
+    let mut ranges: Vec<_> = (0..=1000).map(f64::from).collect();
+    ranges.push(7800.0);
+    doc["receivers"]["range"] = json!(ranges);
+    assert_eq!(
+        (1..=2000).contains(&checked_survey(&doc).1),
+        CERTIFIED_LIBM_TARGET,
+        "only the far station has a wide beam"
     );
-    for (label, extra_r) in [("z32-survey-plus0", 0.0_f64), ("z32-survey-plus100", 100.0)] {
-        let mut ranges = Vec::with_capacity(survey.len() + 1);
-        ranges.push(extra_r);
-        ranges.extend_from_slice(&survey);
-        let (tel, res) = run_fan(label, 32, &ranges);
-        assert!(
-            tel.fast_field_rays == 61 && tel.certified_field_hits >= 100_000,
-            "{label}: empty gap before dense survey must not disable FAST_FIELD, got {tel:?}"
+    doc["receivers"]["range"] = axis(0.0, 1000.0, 1001);
+    doc["bellhop"]["box"]["range"] = json!(1100.0);
+    doc["bellhop"]["angles"] = axis(70.0, 71.0, 7);
+    assert_eq!(
+        checked_survey(&doc).1 >= 1000,
+        CERTIFIED_LIBM_TARGET,
+        "wide beam"
+    );
+    doc["receivers"]["depth"] = axis(0.5, 99.5, 32);
+    doc["bellhop"]["angles"] = axis(70.0, 70.02, 7);
+    assert_eq!(
+        checked_survey(&doc).1 >= 100,
+        CERTIFIED_LIBM_TARGET,
+        "long shared window"
+    );
+
+    for (nz, sparse, dense) in [(26, 251, 10_001), (32, 351, 1001)] {
+        assert_eq!(checked_survey(&survey(nz, axis(0.0, 1000.0, sparse))).1, 0);
+        assert_eq!(
+            checked_survey(&survey(nz, axis(0.0, 1000.0, dense))).1 > 0,
+            CERTIFIED_LIBM_TARGET
         );
-        let orig_samples = &res_only.field_sources[0].samples;
-        let shifted_samples = &res.field_sources[0].samples[32..];
-        assert_eq!(orig_samples.len(), shifted_samples.len());
-        for (idx, (a, b)) in orig_samples.iter().zip(shifted_samples).enumerate() {
-            assert_eq!(
-                (a.pressure.re.to_bits(), a.pressure.im.to_bits()),
-                (b.pressure.re.to_bits(), b.pressure.im.to_bits()),
-                "{label}: original survey sample {idx} changed bits"
-            );
+    }
+    checked_survey(&survey(26, axis(0.0, 1000.0, 1001)));
+    let mut diag = survey(64, axis(0.0, 1000.0, 1001));
+    diag["bellhop"]["angles"] = axis(44.0, 45.0, 61);
+    for (step, wide) in [(30.0, false), (150.0, true)] {
+        diag["bellhop"]["step"] = json!(step);
+        assert_eq!(checked_survey(&diag).1 > 0, wide && CERTIFIED_LIBM_TARGET);
+    }
+}
+
+#[test]
+fn mixed_density_does_not_change_shared_stations() {
+    let far: Vec<_> = (0..=2000).map(|i| 800.0 + 0.1 * f64::from(i)).collect();
+    let (reference, hits) = checked_survey(&survey(32, json!(far)));
+    assert_eq!(hits >= 100_000, CERTIFIED_LIBM_TARGET);
+    for r in [0.0, 100.0] {
+        let mut ranges = vec![r];
+        ranges.extend_from_slice(&far);
+        let (bits, _) = checked_survey(&survey(32, json!(ranges)));
+        assert_eq!(bits[32..], reference);
+    }
+    let mut prefix = Vec::new();
+    for (nz, n) in [(32, 667), (32, 668), (32, 1001), (26, 668)] {
+        let mut r: Vec<_> = (0..n).map(|i| 0.001 + 0.016 * f64::from(i)).collect();
+        r.extend_from_slice(&far);
+        let (bits, hits) = checked_survey(&survey(nz, json!(r)));
+        assert_eq!(
+            hits > 0,
+            CERTIFIED_LIBM_TARGET,
+            "far survey still uses recurrence"
+        );
+        if nz == 32 {
+            assert_eq!(bits[bits.len() - reference.len()..], reference);
+            if prefix.is_empty() {
+                prefix.extend_from_slice(&bits[..667 * 32]);
+            } else {
+                assert_eq!(bits[..667 * 32], prefix);
+            }
         }
     }
+    let mut near: Vec<_> = (0..2000)
+        .map(|i| 0.001 + 16.0 * f64::from(i) / 2000.0)
+        .collect();
+    near.extend_from_slice(&far[..200]);
+    checked_survey(&survey(32, json!(near)));
 
-    // 2. Dense band (`1001` ranges in `980..998 m`) dominating `251` sparse ranges (~80%).
-    let plain: Vec<f64> = (0..=250).map(|i| 4.0 * f64::from(i)).collect();
-    let mut band = plain.clone();
-    band.extend((0..1001).map(|i| 980.001 + 0.018 * f64::from(i)));
-    band.sort_by(f64::total_cmp);
-    let (tel_band, _) = run_fan("fan-z32-band1001", 32, &band);
-    assert!(
-        tel_band.fast_field_rays == 61 && tel_band.certified_field_hits >= 50_000,
-        "fan-z32-band1001: dense band covering ~80% of active ranges must use FAST_FIELD, got {tel_band:?}"
-    );
-
-    // 3. Dense prefix or suffix (`96` or `250` ranges) below 75% share stays on exact P1.
-    for (label, start_r, count) in [
-        ("fan-z32-head96", 0.13_f64, 96_u32),
-        ("fan-z32-tail96", 967.13, 96),
-        ("fan-z32-head250", 0.13, 250),
-        ("fan-z32-tail250", 967.13, 250),
+    let plain: Vec<_> = (0..=250).map(|i| 4.0 * f64::from(i)).collect();
+    for (start, dr, n, freq) in [
+        (1.0, 0.09, 8, 1000),
+        (997.0, 0.09, 8, 1000),
+        (0.13, 32.0 / 96.0, 96, 1000),
+        (967.13, 32.0 / 96.0, 96, 1000),
+        (0.13, 32.0 / 250.0, 250, 1000),
+        (967.13, 32.0 / 250.0, 250, 1000),
+        (980.001, 0.018, 1001, 1000),
+        (0.001, 0.016, 1001, 1000),
+        (980.001, 0.018, 1001, 8000),
     ] {
         let mut ranges = plain.clone();
-        ranges.extend((0..count).map(|i| start_r + (32.0 * f64::from(i)) / f64::from(count)));
+        ranges.extend((0..n).map(|i| start + dr * f64::from(i)));
         ranges.sort_by(f64::total_cmp);
-        let (tel, _) = run_fan(label, 32, &ranges);
-        assert_eq!(
-            tel.fast_field_rays, 0,
-            "{label}: sub-75% dense band must stay symmetrically on exact P1, got {tel:?}"
-        );
+        let mut doc = survey(32, json!(ranges));
+        doc["frequency"] = json!(freq);
+        checked_survey(&doc);
     }
 }
 
-/// Regression for P2 Review #15:
-/// - Non-steep narrow rays weight each active range by its clamped depth-window
-///   length (with a 4-depth floor), so adding short grazing-window stations
-///   (`slab-short334/335/500`, uniform `nonsteep-slab-0`) does not disable
-///   `FAST_FIELD` for long qualifying windows (`> 90%` of depth iterations).
-/// - Dense bands where `range_fast_field_plan` cannot keep `q(z)` single-sign
-///   (`fan-z32-nearband1001`) or `compute_step_phasor` rejects `grid_phase_err`
-///   (`fan-z32-band1001-f8000`) do not accumulate narrow-beam fast qualification
-///   and route to exact P1 (`fast_field_rays == 0`). All cases match exact P1
-///   bit-for-bit.
 #[test]
-#[allow(clippy::too_many_lines)]
-fn nonsteep_depth_work_weighting_and_zero_plan_guards() {
-    let run_slab = |title: &str, ranges: &[f64]| {
-        let ranges_json = ranges
-            .iter()
-            .map(|r| format!("{r:.9}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "{title}",
-            "frequency": 1000.0, "interpolation": "c_linear",
-            "media": [{{"to": 1500.0, "ssp": [[0.0, 1500.0], [1500.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 849.5, "to": 857.25, "count": 32}}, "range": [{ranges_json}]}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 44.95, "to": 45.05, "count": 61}}, "step": 10.0, "box": {{"depth": 1510.0, "range": 1050.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let result = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        assert!(
-            assert_case_matches_exact_p1(title, json.as_bytes()).is_ok(),
-            "{title}: must match exact P1 bit-for-bit"
-        );
-        (tel, result)
-    };
-
-    // 1. Paired non-steep slab cases (`334` vs `335` vs `500` short-window stations,
-    //    plus continuous uniform `799..809 m` band).
-    let long_band: Vec<f64> = (0..=1001).map(|i| 801.0 + f64::from(i) / 350.0).collect();
-    let mut r334 = long_band.clone();
-    r334.extend((0..334).map(|i| 807.0 + 0.003 * f64::from(i)));
-    let (tel334, res334) = run_slab("slab-short334", &r334);
-    assert!(
-        tel334.fast_field_rays == 61 && tel334.certified_field_hits >= 10_000,
-        "slab-short334 must keep all 61 rays on FAST_FIELD, got {tel334:?}"
-    );
-    for (label, short_count) in [("slab-short335", 335_u32), ("slab-short500", 500)] {
-        let mut ranges = long_band.clone();
-        ranges.extend((0..short_count).map(|i| 807.0 + 0.003 * f64::from(i)));
-        let (tel, res) = run_slab(label, &ranges);
-        assert!(
-            tel.fast_field_rays == 61 && tel.certified_field_hits >= 10_000,
-            "{label}: short grazing stations must not turn off FAST_FIELD for dominant long windows, got {tel:?}"
-        );
-        if short_count == 335 {
-            let orig = &res334.field_sources[0].samples;
-            let prefix = &res.field_sources[0].samples[..orig.len()];
-            for (idx, (a, b)) in orig.iter().zip(prefix).enumerate() {
-                assert_eq!(
-                    (a.pressure.re.to_bits(), a.pressure.im.to_bits()),
-                    (b.pressure.re.to_bits(), b.pressure.im.to_bits()),
-                    "slab-short335 sample {idx} changed bits relative to slab-short334"
-                );
-            }
-        }
-    }
-    let uniform_slab: Vec<f64> = (0..=2000).map(|i| 799.0 + 0.005 * f64::from(i)).collect();
-    let (tel_unif, _) = run_slab("nonsteep-slab-0", &uniform_slab);
-    assert!(
-        tel_unif.fast_field_rays == 61 && tel_unif.certified_field_hits >= 10_000,
-        "nonsteep-slab-0 continuous band must route all 61 rays to FAST_FIELD, got {tel_unif:?}"
-    );
-
-    // 2. Near-source dense band (`0.001..16.001 m`, `q` flips sign across depth window)
-    //    and 8 kHz `grid_phase_err`-rejected dense band must both stay on exact P1.
-    let plain: Vec<f64> = (0..=250).map(|i| 4.0 * f64::from(i)).collect();
-    let mut near_band = plain.clone();
-    near_band.extend((0..1001).map(|i| 0.001 + 0.016 * f64::from(i)));
-    near_band.sort_by(f64::total_cmp);
-    let mut far_band = plain;
-    far_band.extend((0..1001).map(|i| 980.001 + 0.018 * f64::from(i)));
-    far_band.sort_by(f64::total_cmp);
-    for (title, freq, ranges) in [
-        ("fan-z32-nearband1001", 1000.0_f64, &near_band),
-        ("fan-z32-band1001-f8000", 8000.0, &far_band),
-    ] {
-        let ranges_json = ranges
-            .iter()
-            .map(|r| format!("{r:.6}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "{title}",
-            "frequency": {freq}, "interpolation": "c_linear",
-            "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": 32}}, "range": [{ranges_json}]}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": 1100.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let _ = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        assert_eq!(
-            tel.fast_field_rays, 0,
-            "{title}: zero-plan dense band must stay on exact P1, got {tel:?}"
-        );
-        assert!(
-            assert_case_matches_exact_p1(title, json.as_bytes()).is_ok(),
-            "{title}: must match exact P1 bit-for-bit"
-        );
-    }
-}
-
-/// Regression for P2 Review #16:
-/// - Adding an out-of-window receiver depth (`465 m` or `455 m` ahead of
-///   `475..615 m`) must not reject a non-steep Gaussian segment whose actual
-///   discrete window depths (`475..615 m`) keep `q(z)` strictly single-sign;
-///   all 61 rays remain on `FAST_FIELD` with bit-identical original pressures.
-/// - Prepending zero-plan near-source stations (`667`, `668`, or `1001`
-///   stations in `0.001..16.001 m`) ahead of a profitable far-field survey
-///   (`800..1000 m`, `2001` stations) must keep all 61 rays on `FAST_FIELD`
-///   for both 32-depth and 26-depth fans while preserving exact bits on all
-///   shared stations; a tiny 200-station far survey overwhelmed by 2,000
-///   near-source stations stays on exact P1.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn discrete_q_endpoint_and_mixed_near_far_survey_routing() {
-    // 1. Out-of-window Gaussian depth prefix (`475`, `465`, `455` m).
-    let gauss_ranges: Vec<f64> = (0..=80).map(|i| 43.0 + 0.1 * f64::from(i)).collect();
-    let gauss_ranges_json = gauss_ranges
-        .iter()
-        .map(|r| format!("{r:.6}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let run_gauss = |title: &str, depth_from: f64, depth_count: usize| {
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "{title}",
-            "frequency": 590.0, "interpolation": "c_linear",
-            "media": [{{"to": 1000.0, "ssp": [[0.0, 1500.0], [1000.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [500.0]}},
-            "receivers": {{"depth": {{"from": {depth_from}, "to": 615.0, "count": {depth_count}}}, "range": [{gauss_ranges_json}]}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_gaussian_cartesian", "angles": {{"from": 58.95, "to": 59.05, "count": 61}}, "step": 100.0, "box": {{"depth": 1010.0, "range": 260.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let result = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        assert!(
-            assert_case_matches_exact_p1(title, json.as_bytes()).is_ok(),
-            "{title}: must match exact P1 bit-for-bit"
-        );
-        (tel, result)
-    };
-
-    let (tel475, res475) = run_gauss("gauss-r81-z475", 475.0, 15);
-    assert!(
-        tel475.fast_field_rays == 61 && tel475.certified_field_hits >= 40_000,
-        "gauss-r81-z475 must keep all 61 rays on FAST_FIELD, got {tel475:?}"
-    );
-    for (title, depth_from, depth_count, skip_depths) in [
-        ("gauss-r81-z465", 465.0_f64, 16_usize, 1_usize),
-        ("gauss-r81-z455", 455.0, 17, 2),
-    ] {
-        let (tel, res) = run_gauss(title, depth_from, depth_count);
-        assert!(
-            tel.fast_field_rays == 61 && tel.certified_field_hits >= 40_000,
-            "{title}: out-of-window depth must not reject valid Gaussian fast plans, got {tel:?}"
-        );
-        let orig = &res475.field_sources[0].samples;
-        let cand = &res.field_sources[0].samples;
-        for r_idx in 0..gauss_ranges.len() {
-            for z_idx in 0..15 {
-                let a = orig[r_idx * 15 + z_idx].pressure;
-                let b = cand[r_idx * depth_count + skip_depths + z_idx].pressure;
-                assert_eq!(
-                    (a.re.to_bits(), a.im.to_bits()),
-                    (b.re.to_bits(), b.im.to_bits()),
-                    "{title}: sample (r={r_idx}, z={z_idx}) changed bits"
-                );
-            }
-        }
-    }
-
-    // 2. Mixed near-source zero-plan band + profitable far-field survey.
-    let survey: Vec<f64> = (0..=2000).map(|i| 800.0 + 0.1 * f64::from(i)).collect();
-    let run_mix = |title: &str, depth_count: usize, ranges: &[f64]| {
-        let ranges_json = ranges
-            .iter()
-            .map(|r| format!("{r:.6}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "{title}",
-            "frequency": 1000.0, "interpolation": "c_linear",
-            "media": [{{"to": 100.0, "ssp": [[0.0, 1500.0], [100.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [50.0]}},
-            "receivers": {{"depth": {{"from": 0.5, "to": 99.5, "count": {depth_count}}}, "range": [{ranges_json}]}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_hat_cartesian", "angles": {{"from": 70.0, "to": 71.0, "count": 61}}, "step": 10.0, "box": {{"depth": 110.0, "range": 1100.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let result = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        assert!(
-            assert_case_matches_exact_p1(title, json.as_bytes()).is_ok(),
-            "{title}: must match exact P1 bit-for-bit"
-        );
-        (tel, result)
-    };
-
-    let mut r667: Vec<f64> = (0..667).map(|i| 0.001 + 0.016 * f64::from(i)).collect();
-    r667.extend_from_slice(&survey);
-    let (tel667, res667) = run_mix("mix-z32-near667", 32, &r667);
-    assert!(
-        tel667.fast_field_rays == 61 && tel667.certified_field_hits >= 100_000,
-        "mix-z32-near667 must keep all 61 rays on FAST_FIELD, got {tel667:?}"
-    );
-    for (title, depth_count, near_count) in [
-        ("mix-z32-near668", 32_usize, 668_u32),
-        ("mix-z32-near1001", 32, 1001),
-        ("mix-z26-near668", 26, 668),
-    ] {
-        let mut ranges: Vec<f64> = (0..near_count)
-            .map(|i| 0.001 + 0.016 * f64::from(i))
+fn clipped_depth_windows_preserve_shared_pressures() {
+    let mut slab = survey(32, Value::Null);
+    slab["media"][0] = json!({"to":1500,"ssp":[[0,1500],[1500,1500]],"mesh":2});
+    slab["receivers"]["depth"] = axis(849.5, 857.25, 32);
+    slab["bellhop"]["angles"] = axis(44.95, 45.05, 61);
+    slab["bellhop"]["box"] = json!({"depth":1510,"range":1050});
+    let mut prefix = Vec::new();
+    for n in [334, 335, 500] {
+        let ranges: Vec<_> = (0..=1001)
+            .map(|i| 801.0 + f64::from(i) / 350.0)
+            .chain((0..n).map(|i| 807.0 + 0.003 * f64::from(i)))
             .collect();
-        ranges.extend_from_slice(&survey);
-        let (tel, res) = run_mix(title, depth_count, &ranges);
-        assert!(
-            tel.fast_field_rays == 61 && tel.certified_field_hits >= 100_000,
-            "{title}: near-source zero-plan band must not disable profitable far survey, got {tel:?}"
+        slab["receivers"]["range"] = json!(ranges);
+        let (bits, hits) = checked_survey(&slab);
+        assert_eq!(
+            hits >= 10_000,
+            CERTIFIED_LIBM_TARGET,
+            "slab-short{n}: {hits} certified hits"
         );
-        if title == "mix-z32-near668" {
-            let a = &res667.field_sources[0].samples;
-            let b = &res.field_sources[0].samples;
-            // First 667 near stations and trailing 2001 survey stations match bit-for-bit.
-            for idx in 0..(667 * 32) {
-                assert_eq!(
-                    (a[idx].pressure.re.to_bits(), a[idx].pressure.im.to_bits()),
-                    (b[idx].pressure.re.to_bits(), b[idx].pressure.im.to_bits()),
-                    "mix-z32-near668 near sample {idx} changed bits"
-                );
-            }
-            for idx in 0..(2001 * 32) {
-                let pa = a[667 * 32 + idx].pressure;
-                let pb = b[668 * 32 + idx].pressure;
-                assert_eq!(
-                    (pa.re.to_bits(), pa.im.to_bits()),
-                    (pb.re.to_bits(), pb.im.to_bits()),
-                    "mix-z32-near668 survey sample {idx} changed bits"
-                );
+        if prefix.is_empty() {
+            prefix = bits;
+        } else {
+            assert_eq!(bits[..prefix.len()], prefix);
+        }
+    }
+    slab["receivers"]["range"] = axis(799.0, 809.0, 2001);
+    assert_eq!(
+        checked_survey(&slab).1 >= 10_000,
+        CERTIFIED_LIBM_TARGET,
+        "uniform slab"
+    );
+
+    let mut gaussian = gaussian_survey();
+    let mut original = Vec::new();
+    for (start, nz) in [(475.0, 15), (465.0, 16), (455.0, 17)] {
+        gaussian["receivers"]["depth"] = axis(start, 615.0, nz);
+        let (bits, hits) = checked_survey(&gaussian);
+        assert_eq!(hits > 0, CERTIFIED_LIBM_TARGET);
+        if original.is_empty() {
+            original = bits;
+        } else {
+            for (a, b) in original
+                .as_chunks::<15>()
+                .0
+                .iter()
+                .zip(bits.chunks_exact(nz))
+            {
+                assert_eq!(a, &b[nz - 15..]);
             }
         }
     }
+}
 
-    // Tiny 200-station far survey overwhelmed by 2,000 zero-plan near-source
-    // stations must route to exact P1.
-    let mut r_overwhelmed: Vec<f64> = (0..2000)
-        .map(|i| 0.001 + (16.0 * f64::from(i)) / 2000.0)
-        .collect();
-    r_overwhelmed.extend((0..200).map(|i| 800.0 + 0.1 * f64::from(i)));
-    let (tel_overwhelmed, _) = run_mix("mix-z32-near2000-s200", 32, &r_overwhelmed);
-    assert_eq!(
-        tel_overwhelmed.fast_field_rays, 0,
-        "mix-z32-near2000-s200: tiny far survey under 2000 near-source stations must stay on exact P1, got {tel_overwhelmed:?}"
-    );
+fn gaussian_survey() -> Value {
+    let mut doc = survey(15, axis(43.0, 51.0, 81));
+    doc["frequency"] = json!(590);
+    doc["source"]["depth"] = json!([500.0]);
+    doc["media"][0] = json!({"to":1000,"ssp":[[0,1500],[1000,1500]],"mesh":2});
+    doc["bellhop"] = json!({"run":"coherent","beam":"geometric_gaussian_cartesian","angles":axis(58.95,59.05,61),"step":100,"box":{"depth":1010,"range":260}});
+    doc
+}
 
-    // 3. Review #17: non-steep Gaussian segments whose actual receiver ranges
-    //    cannot keep `q(z)` single-sign across the discrete depth window
-    //    (`g801-z500-r32`, `gauss-r81-z465-at24`, `gauss-r81-z475-at24`) must
-    //    stay on exact P1 (`fast_field_rays == 0`), even though an unoccupied
-    //    farther geometric segment endpoint would have kept `q(z)` positive.
-    for (title, z_from, z_to, z_count, r_from, r_to, r_count, expect_nonzero) in [
-        (
-            "g801-z500-r32",
-            466.0_f64,
-            500.0_f64,
-            18_usize,
-            32.0_f64,
-            40.0_f64,
-            801_usize,
-            true,
-        ),
-        (
-            "gauss-r81-z465-at24",
-            465.0,
-            615.0,
-            16,
-            24.0,
-            32.0,
-            81,
-            false,
-        ),
-        (
-            "gauss-r81-z475-at24",
-            475.0,
-            615.0,
-            15,
-            24.0,
-            32.0,
-            81,
-            false,
-        ),
+#[test]
+fn sign_changing_gaussian_windows_skip_column_plans() {
+    let mut gaussian = gaussian_survey();
+    for (z0, z1, nz, r0, r1, nr) in [
+        (466.0, 500.0, 18, 32.0, 40.0, 801),
+        (465.0, 615.0, 16, 24.0, 32.0, 81),
+        (475.0, 615.0, 15, 24.0, 32.0, 81),
     ] {
-        let json = format!(
-            r#"{{
-            "pelagic": 2, "model": "bellhop", "title": "{title}",
-            "frequency": 590.0, "interpolation": "c_linear",
-            "media": [{{"to": 1000.0, "ssp": [[0.0, 1500.0], [1000.0, 1500.0]], "mesh": 2}}],
-            "surface": "vacuum", "bottom": "rigid",
-            "source": {{"depth": [500.0]}},
-            "receivers": {{"depth": {{"from": {z_from}, "to": {z_to}, "count": {z_count}}}, "range": {{"from": {r_from}, "to": {r_to}, "count": {r_count}}}}},
-            "bellhop": {{"run": "coherent", "beam": "geometric_gaussian_cartesian", "angles": {{"from": 58.95, "to": 59.05, "count": 61}}, "step": 100.0, "box": {{"depth": 1010.0, "range": 260.0}}}}
-        }}"#
-        );
-        let case = crate::json::load_case_document(json.as_bytes())
-            .unwrap()
-            .value;
-        influence::reset_fast_path_telemetry();
-        let result = crate::parallelism::with_threads(NonZeroUsize::MIN, || {
-            run(&case, SimulationLimits::default())
-        })
-        .unwrap();
-        let tel = influence::read_fast_path_telemetry();
-        assert_eq!(
-            tel.fast_field_rays, 0,
-            "{title}: zero-plan actual receiver range band must stay on exact P1, got {tel:?}"
-        );
-        if expect_nonzero {
-            let nonzero = result.field_sources[0]
-                .samples
-                .iter()
-                .filter(|s| s.pressure.re != 0.0 || s.pressure.im != 0.0)
-                .count();
+        gaussian["receivers"] = json!({"depth":axis(z0,z1,nz),"range":axis(r0,r1,nr)});
+        let (result, telemetry) =
+            compare_cartesian_paths("sign change", &serde_json::to_vec(&gaussian).unwrap());
+        let field = result.unwrap();
+        assert_eq!(telemetry.fast_plan_attempts, 0, "{nz}-depth window");
+        if nz == 18 {
             assert!(
-                nonzero >= 1_000,
-                "{title}: expected substantial non-zero field, got {nonzero}"
+                field.field_sources[0]
+                    .samples
+                    .iter()
+                    .filter(|s| s.pressure.re != 0.0 || s.pressure.im != 0.0)
+                    .count()
+                    >= 1000
             );
         }
-        assert!(
-            assert_case_matches_exact_p1(title, json.as_bytes()).is_ok(),
-            "{title}: must match exact P1 bit-for-bit"
-        );
     }
 }
