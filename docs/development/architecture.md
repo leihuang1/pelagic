@@ -181,10 +181,10 @@ stays on the calling thread:
   KRAKENC retain their separate searches; elastic counts need not be monotonic.
   See [fluid root search](kraken-internals.md#fluid-root-search) for the invariant,
   tolerance and fallback. First-mesh mode shapes run in parallel too, also in root order. Real fluid
-  modes share each pass in fours, each with its own pivots, stopping point and
-  failure. Workers take that lane scratch as they start, while it stays within
-  64 MiB across all of them, including workers that join later; the rest, and all
-  workers for elastic media, hold one mode at a time.
+  modes share each pass [in groups of four or eight](kraken-internals.md#mode-shape-scratch).
+  Each mode keeps its own pivots, stopping point and failure. Workers claim lane
+  scratch as they start, up to 64 MiB across all of them, including late workers.
+  The rest, and all workers for elastic media, hold one mode at a time.
   Range-independent FIELD tabulates each mode's amplitude, receiver offset and
   range phase once, then computes rows of receivers in parallel with the same
   operations per modal term. Sixteen ranges share each modal loop, with one running

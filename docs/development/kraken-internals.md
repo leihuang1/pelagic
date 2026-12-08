@@ -206,9 +206,11 @@ Real KRAKEN shares each mesh's off-diagonal coefficients and their ordered absol
 sum across its roots. Each shape worker owns two zero-initialized vectors: paired
 inverse-iteration factor rows (`a`, `b`, where back-substitution overwrites `a`
 with the iterate `phi` in place) and one byte of pivot bits per row. Four or eight
-fluid roots share a row-major pass (selecting eight lanes when `roots > 4 × threads`
-and all workers fit within the 64 MiB lane allowance, and padding short trailing
-chunks inside the worker's lane scratch); scalar shapes use the same kernel at
+fluid roots share a row-major pass. Eight lanes require more than four roots per
+currently available thread and enough of the 64 MiB lane allowance for every
+worker the eight-lane map could start, including later loans. This worker limit
+takes the batch count and inline-work cutoff into account. Workers pad short
+trailing chunks inside their lane scratch; scalar shapes use the same kernel at
 width one. Interior layer diagonals and their absolute sums are fused into the
 elimination pass in depth order without per-row layer searches, while boundary and
 interface arithmetic keeps its original operation order. Mode-norm, volume-loss,

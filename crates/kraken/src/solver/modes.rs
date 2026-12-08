@@ -39,6 +39,8 @@ struct ShapeOffDiagonal {
 struct ShapeScratch<const K: usize> {
     ab: Vec<[[f64; K]; 2]>,
     swapped: Vec<u8>,
+    #[cfg(test)]
+    retries: [usize; K],
 }
 
 impl<const K: usize> ShapeScratch<K> {
@@ -49,6 +51,8 @@ impl<const K: usize> ShapeScratch<K> {
         Self {
             ab: vec![[[0.0; K]; 2]; n],
             swapped: vec![0; n],
+            #[cfg(test)]
+            retries: [0; K],
         }
     }
 
@@ -1162,8 +1166,12 @@ impl<'a> Mesh<'a> {
             return self.modes_scalar(roots, estimated_work, &samples, &off_diagonal, n);
         }
         let threads = crate::parallelism::threads();
+        let wide_workers = crate::parallelism::worker_limit(
+            roots.len().div_ceil(WIDE_SHAPE_LANES),
+            estimated_work,
+        );
         if roots.len() > SHAPE_LANES.saturating_mul(threads)
-            && Self::lane_worker_limit::<WIDE_SHAPE_LANES>(n, lane_bytes) >= threads
+            && Self::lane_worker_limit::<WIDE_SHAPE_LANES>(n, lane_bytes) >= wide_workers
         {
             return self.modes_with_lanes::<WIDE_SHAPE_LANES>(
                 roots,
@@ -1312,12 +1320,155 @@ impl<'a> Mesh<'a> {
     ) -> Result<(NormalMode, Complex64), DiagnosticReport> {
         crate::cancellation::check()?;
         let (d, e) = self.mode_matrix(x);
-        let phi: Vec<[[f64; 1]; 2]> = inverse_iteration(&d, &e)?
-            .into_iter()
-            .map(|v| [[v], [0.0]])
+        self.finish_mode_scalar(x, &mut inverse_iteration(&d, &e)?, samples)
+    }
+
+    // Pre-batching scalar oracle: keep the operation order independent of the lane kernels.
+    #[cfg(test)]
+    fn scalar_integrals(&self, phi: &[f64]) -> (f64, f64, f64) {
+        let (mut norm, mut volume_loss, mut slow) = (0.0, 0.0, 0.0);
+        for layer in &self.layers {
+            for i in 0..=layer.intervals {
+                let value = phi[layer.node_start + i];
+                let coefficient = layer.coefficient_start + i;
+                let weight = if i == 0 || i == layer.intervals {
+                    0.5
+                } else {
+                    1.0
+                };
+                let mass = weight * layer.h * value * value / layer.density;
+                norm += mass;
+                volume_loss += mass * self.b1c[coefficient];
+                slow += mass * (self.b1[coefficient] + 2.0)
+                    / (self.omega * self.omega * layer.h * layer.h);
+            }
+        }
+        (norm, volume_loss, slow)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    fn finish_mode_scalar(
+        &self,
+        x: f64,
+        phi: &mut [f64],
+        samples: &[(usize, f32)],
+    ) -> Result<(NormalMode, Complex64), DiagnosticReport> {
+        let n = phi.len();
+        let (mut norm, volume_loss, mut slow) = self.scalar_integrals(phi);
+        if !self.top_solids.is_empty()
+            || matches!(
+                self.case.surface_boundary,
+                SurfaceBoundary::ElasticHalfSpace { .. }
+            )
+        {
+            let x1 = 0.999_999_9 * x;
+            let x2 = 1.000_000_1 * x;
+            norm += (self.surface_admittance(x2) - self.surface_admittance(x1)) / (x2 - x1)
+                * phi[0].powi(2);
+        }
+        if self.case.surface_boundary.is_half_space() {
+            let gamma = (x - self.surface_complex_k2.re).sqrt();
+            if self.case.surface_boundary == SurfaceBoundary::FluidHalfSpace {
+                let x1 = 0.999_999_9 * x;
+                let x2 = 1.000_000_1 * x;
+                let derivative = (self.surface_gamma(x2).re - self.surface_gamma(x1).re)
+                    / (self.case.surface_density_g_cm3 * (x2 - x1));
+                norm += derivative * phi[0].powi(2);
+            }
+            slow += phi[0].powi(2)
+                / (2.0
+                    * gamma
+                    * self.case.surface_density_g_cm3
+                    * self.case.surface_sound_speed_mps.powi(2));
+        }
+        if self.case.bottom_boundary.is_half_space() || !self.bottom_solids.is_empty() {
+            let gamma = (x - self.bottom_complex_k2.re).sqrt();
+            let x1 = 0.999_999_9 * x;
+            let x2 = 1.000_000_1 * x;
+            let derivative = if !self.bottom_solids.is_empty()
+                || matches!(
+                    self.case.bottom_boundary,
+                    BottomBoundary::ElasticHalfSpace { .. }
+                ) {
+                (self.bottom_admittance(x2) - self.bottom_admittance(x1)) / (x2 - x1)
+            } else {
+                (self.bottom_gamma(x2).re - self.bottom_gamma(x1).re)
+                    / (self.case.bottom_density_g_cm3 * (x2 - x1))
+            };
+            norm += derivative * phi[n - 1].powi(2);
+            if self.case.bottom_boundary.is_half_space() {
+                slow += phi[n - 1].powi(2)
+                    / (2.0
+                        * gamma
+                        * self.case.bottom_density_g_cm3
+                        * self.case.bottom_sound_speed_mps.powi(2));
+            }
+        }
+        if norm <= 0.0 || !norm.is_finite() || !slow.is_finite() {
+            return Err(error("KR0303", "invalid mode normalization", "modes"));
+        }
+        let turning = self
+            .layers
+            .iter()
+            .flat_map(|layer| (1..=layer.intervals).map(move |i| (layer, i)))
+            .find(|(layer, i)| {
+                self.b1[layer.coefficient_start + i] - layer.h * layer.h * x + 2.0 > 0.0
+            })
+            .map_or(n - 2, |(layer, i)| layer.node_start + i);
+        let scale = if phi[turning] < 0.0 {
+            -norm.sqrt().recip()
+        } else {
+            norm.sqrt().recip()
+        };
+        for value in phi.iter_mut() {
+            *value *= scale;
+        }
+        let eigenfunction = samples
+            .iter()
+            .map(|&(upper, weight)| {
+                let value = phi[upper - 1] as f32 + weight * (phi[upper] - phi[upper - 1]) as f32;
+                Complex64::new(f64::from(value), 0.0)
+            })
             .collect();
-        let ([norm], [volume_loss], [slow]) = self.integrate_modes_lanes(&phi);
-        self.finish_mode_lane(x, &phi, 0, norm, volume_loss, slow, samples)
+        let top_loss = if self.case.surface_boundary.is_half_space() {
+            let z = Complex64::new(x, 0.0) - self.surface_complex_k2;
+            -f64::from(
+                num_complex::Complex32::new(z.re as f32, z.im as f32)
+                    .sqrt()
+                    .im,
+            ) * phi[0].powi(2)
+                / self.case.surface_density_g_cm3
+        } else {
+            0.0
+        };
+        let loss_k2 = volume_loss * scale * scale
+            + top_loss
+            + if self.case.bottom_boundary == BottomBoundary::FluidHalfSpace {
+                -self.bottom_gamma(x).im * phi[n - 1].powi(2) / self.case.bottom_density_g_cm3
+            } else {
+                0.0
+            };
+        let perturbation = Complex64::new(0.0, loss_k2)
+            + super::scattering::perturbation(
+                self.case,
+                &self.layers,
+                x.into(),
+                self.omega,
+                |i| self.b1[i].into(),
+                |i| phi[i].into(),
+            );
+        let k = (x + perturbation).sqrt();
+        Ok((
+            NormalMode {
+                horizontal_wavenumber_rad_per_m: k,
+                phase_speed_mps: self.omega / k.re,
+                group_speed_mps: x.sqrt() * norm / (self.omega * slow),
+                attenuation_nepers_per_m: -k.im,
+                eigenfunction,
+            },
+            perturbation,
+        ))
     }
 
     #[allow(
@@ -1333,7 +1484,7 @@ impl<'a> Mesh<'a> {
         off_diagonal: &ShapeOffDiagonal,
         scratch: &mut ShapeScratch<K>,
     ) -> [Result<(), DiagnosticReport>; K] {
-        let ShapeScratch { ab, swapped } = scratch;
+        let ShapeScratch { ab, swapped, .. } = scratch;
         let e = &off_diagonal.values;
         let n = ab.len();
         assert!(n >= 2 && swapped.len() == n && e.len() == n + 1);
@@ -1438,6 +1589,10 @@ impl<'a> Mesh<'a> {
             } else if norm >= 1.0 {
                 Ok(())
             } else {
+                #[cfg(test)]
+                {
+                    scratch.retries[k] += 1;
+                }
                 let d: Vec<_> = (0..n)
                     .map(self.shape_diagonals([x[k]]))
                     .map(|[v]| v)
@@ -2304,7 +2459,7 @@ fn inverse_iteration_lanes<const K: usize>(
     off_diagonal_norms: [f64; K],
     scratch: &mut ShapeScratch<K>,
 ) -> [Result<(), DiagnosticReport>; K] {
-    let ShapeScratch { ab, swapped } = scratch;
+    let ShapeScratch { ab, swapped, .. } = scratch;
     let n = ab.len();
     assert!(n >= 2 && swapped.len() == n && off_diagonals.iter().all(|e| e.len() == n + 1));
     let mut diagonal = diagonals.clone();
@@ -2836,6 +2991,17 @@ mod tests {
         }
     }
 
+    // Intercept the first scratch on the caller before the roots are used.
+    fn first_shape_scratch(mesh: &Mesh, roots: &[f64], lane_bytes: usize) -> (usize, usize) {
+        PROBE_SHAPE_ALLOCATION.set(true);
+        let allocation = std::panic::catch_unwind(|| mesh.modes_within(roots, lane_bytes));
+        PROBE_SHAPE_ALLOCATION.set(false);
+        *allocation
+            .expect_err("admission must reach scratch initialization")
+            .downcast::<(usize, usize)>()
+            .expect("scratch allocation probe")
+    }
+
     #[test]
     fn lane_admission_keeps_lane_scratch_and_shared_off_diagonal_in_budget() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/Pekeris");
@@ -2850,47 +3016,56 @@ mod tests {
         // admitted workers pad short tails inside their lane scratch and never allocate a scalar scratch.
         for threads in [1, 4] {
             for (lane_bytes, width) in [(4_315, 4), (4_314, 1)] {
-                PROBE_SHAPE_ALLOCATION.with(|probe| {
-                    probe.set(true);
-                    let allocation = std::panic::catch_unwind(|| {
-                        crate::parallelism::with_threads(
-                            std::num::NonZeroUsize::new(threads).unwrap(),
-                            // Tiny work stays on the caller; intercept before allocating either scratch.
-                            || mesh.modes_within(&[0.0; 4], lane_bytes),
-                        )
-                    });
-                    probe.set(false);
-                    let actual = allocation
-                        .expect_err("admission must reach scratch initialization")
-                        .downcast::<(usize, usize)>()
-                        .expect("scratch allocation probe");
-                    assert_eq!(
-                        *actual,
-                        (width, 59),
-                        "{lane_bytes} bytes, {threads} threads"
-                    );
-                });
+                let actual = crate::parallelism::with_threads(
+                    std::num::NonZeroUsize::new(threads).unwrap(),
+                    || first_shape_scratch(&mesh, &[0.0; 4], lane_bytes),
+                );
+                assert_eq!(actual, (width, 59), "{lane_bytes} bytes, {threads} threads");
             }
         }
         // With more roots than SHAPE_LANES * threads, K=8 is selected when all threads fit,
         // and falls back to K=4 one byte below the K=8 threshold.
         for (lane_bytes, width) in [(8_091, 8), (8_090, 4)] {
-            PROBE_SHAPE_ALLOCATION.with(|probe| {
-                probe.set(true);
-                let allocation = std::panic::catch_unwind(|| {
-                    crate::parallelism::with_threads(
-                        std::num::NonZeroUsize::new(1).unwrap(),
-                        || mesh.modes_within(&[0.0; 5], lane_bytes),
-                    )
-                });
-                probe.set(false);
-                let actual = allocation
-                    .expect_err("admission must reach scratch initialization")
-                    .downcast::<(usize, usize)>()
-                    .expect("scratch allocation probe");
-                assert_eq!(*actual, (width, 59), "{lane_bytes} bytes, wide threshold");
+            let actual = crate::parallelism::with_threads(std::num::NonZeroUsize::MIN, || {
+                first_shape_scratch(&mesh, &[0.0; 5], lane_bytes)
             });
+            assert_eq!(actual, (width, 59), "{lane_bytes} bytes, wide threshold");
         }
+    }
+
+    #[test]
+    fn wide_admission_reserves_for_a_possible_late_worker() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/Pekeris");
+        let mut input = load_case(root.with_extension("env"), root.with_extension("flp"))
+            .unwrap()
+            .into_definition();
+        input.mesh_points = 2048;
+        let case = Case::from_definition(input).unwrap();
+        let mesh = fixture_mesh(&case, 1).unwrap();
+        let n = mesh.b1.len();
+        let roots = [0.0; 17];
+        assert!(roots.len() * n > crate::parallelism::INLINE_WORK);
+        let two_wide = (n + 1) * size_of::<f64>() + 2 * n * 129;
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        crate::parallelism::with_threads(std::num::NonZeroUsize::new(2).unwrap(), || {
+            crate::parallelism::map_window(2, |index| {
+                if index == 1 {
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(30))
+                        .unwrap();
+                    return;
+                }
+                assert_eq!(crate::parallelism::threads(), 1);
+                assert_eq!(crate::parallelism::thread_limit(), 2);
+                let below = first_shape_scratch(&mesh, &roots, two_wide - 1);
+                let exact = first_shape_scratch(&mesh, &roots, two_wide);
+                release.send(()).unwrap();
+                assert_eq!(below, (4, n));
+                assert_eq!(exact, (8, n));
+            });
+        });
     }
 
     #[test]
@@ -3053,6 +3228,86 @@ mod tests {
                 }
                 assert_eq!(pointers, (scratch.ab.as_ptr(), scratch.swapped.as_ptr()));
             }
+        }
+    }
+
+    #[test]
+    fn mixed_layer_integrals_and_finished_modes_match_parent_bits() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/LayeredFluidFractional");
+        let mut input = load_case(root.with_extension("env"), root.with_extension("flp"))
+            .unwrap()
+            .into_definition();
+        input.water_attenuation_db_per_wavelength.clear();
+        input.interface_roughness_m = vec![0.0, 0.5, 0.0];
+        let case = Case::from_definition(input).unwrap();
+        let mesh = fixture_mesh(&case, 1).unwrap();
+        assert_eq!(mesh.layer_has_loss, [false, true]);
+        assert_eq!(mesh.layers[0].density.to_bits(), 1.0_f64.to_bits());
+        assert_ne!(mesh.layers[1].density.to_bits(), 1.0_f64.to_bits());
+        let samples = mesh.sample_brackets();
+        let roots = mesh.roots(&Refinement::default(), &mut 0).unwrap();
+        let x: [_; WIDE_SHAPE_LANES] = std::array::from_fn(|k| roots[k % roots.len()]);
+        let off = mesh.shape_off_diagonal();
+        let mut scratch = ShapeScratch::new(off.values.len() - 1);
+        for result in mesh.inverse_iteration_mesh_lanes(x, x.len(), &off, &mut scratch) {
+            result.unwrap();
+        }
+        // Invalid interior masses in the unit-density lossless layer must not affect neighbors.
+        let valid = x.len() - 2;
+        scratch.ab[1][0][valid] = f64::MAX;
+        scratch.ab[1][0][valid + 1] = f64::NAN;
+        let (norms, losses, slows) = mesh.integrate_modes_lanes(&scratch.ab);
+        for (k, x) in x.into_iter().enumerate() {
+            let mut phi = scratch.gather(k);
+            if k < valid {
+                let (norm, loss, slow) = mesh.scalar_integrals(&phi);
+                assert_eq!(
+                    [norms[k], losses[k], slows[k]].map(f64::to_bits),
+                    [norm, loss, slow].map(f64::to_bits),
+                    "integrals for lane {k}"
+                );
+            }
+            let expected = mesh.finish_mode_scalar(x, &mut phi, &samples);
+            let actual =
+                mesh.finish_mode_lane(x, &scratch.ab, k, norms[k], losses[k], slows[k], &samples);
+            if k < valid {
+                assert_eq!(
+                    mode_bits(&actual.unwrap()),
+                    mode_bits(&expected.unwrap()),
+                    "mode for lane {k}"
+                );
+            } else {
+                assert_eq!(actual.unwrap_err(), expected.unwrap_err());
+            }
+        }
+    }
+
+    #[test]
+    fn padded_wide_batch_retries_only_the_last_active_lane() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/FluidBoundaryVV");
+        let mut input = load_case(root.with_extension("env"), root.with_extension("flp"))
+            .unwrap()
+            .into_definition();
+        input.mesh_points = 100;
+        input.water_attenuation_db_per_wavelength.clear();
+        for point in &mut input.sound_speed_profile {
+            point.sound_speed_mps = 1500.0;
+        }
+        let case = Case::from_definition(input).unwrap();
+        let mesh = fixture_mesh(&case, 1).unwrap();
+        // Uniform h=1 vacuum guide: first discrete sine mode. Detuning it by 2e-10
+        // gives a first back-solve norm near 0.42, then a second above 3.
+        let root = mesh.b1[1] + 2.0 * (super::PI / 100.0).cos();
+        let roots = [root, root + 2e-10];
+        let off = mesh.shape_off_diagonal();
+        let mut scratch = ShapeScratch::<WIDE_SHAPE_LANES>::new(off.values.len() - 1);
+        mesh.mode_batch(&roots, &mesh.sample_brackets(), &off, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.retries, [0, 1, 0, 0, 0, 0, 0, 0]);
+        for (lane, x) in roots.into_iter().enumerate() {
+            let (d, e) = mesh.mode_matrix(x);
+            assert_inverse_result(Ok(scratch.gather(lane)), inverse_iteration(&d, &e));
         }
     }
 
