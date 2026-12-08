@@ -176,6 +176,21 @@ fn tabulate_field(
     )
 }
 
+// For finite ik and either signed zero offset, cos is one and sin retains its sign.
+fn zero_offset_phase(ik: Complex64, offset: f64) -> Complex64 {
+    Complex64::new(1.0, ik.im * offset)
+}
+
+// None only for a permanently serial scope: idle siblings can join between chunks.
+fn field_row_group(row_count: usize, row_work: usize, tile_len: usize) -> Option<usize> {
+    let threads = crate::parallelism::thread_limit().min(crate::parallelism::MAX_WORKERS);
+    (threads > 1).then(|| {
+        let min_group = (crate::parallelism::INLINE_WORK / row_work.max(1)).max(1);
+        let target_group = row_count.div_ceil(threads * 4).clamp(1, tile_len);
+        min_group.max(target_group)
+    })
+}
+
 /// FIELD at these ranges and offsets, with every other setting taken from `case`.
 /// Range-phase and source-amplitude tables hold at most about `table_values`
 /// modal terms each; the table size never changes the result.
@@ -365,8 +380,9 @@ fn tabulate_field_query(
                         {
                             let receiver_shape = bracket.sample(&mode.eigenfunction);
                             let product = amplitude * single(receiver_shape);
-                            scratch
-                                .push(single(double(product) * Complex64::new(1.0, ik.im * 0.0)));
+                            scratch.push(single(
+                                double(product) * zero_offset_phase(ik, receiver_offset),
+                            ));
                         }
                     } else {
                         for ((mode, &amplitude), &(_, ik)) in
@@ -408,6 +424,7 @@ fn tabulate_field_query(
                 match &phases {
                     FieldPhases::Scalar(phases) => {
                         for local_row in 0..tile_rows {
+                            crate::cancellation::check()?;
                             let row = tile_start + local_row;
                             let receiver_offset = receiver_offsets_m[row % receiver_count];
                             let offset_shapes =
@@ -435,6 +452,7 @@ fn tabulate_field_query(
                     FieldPhases::RangeLanes(phases) => {
                         for (group_idx, lane_ranges) in ranges.chunks(FIELD_RANGE_LANES).enumerate()
                         {
+                            crate::cancellation::check()?;
                             let phase_slice =
                                 &phases[group_idx * mode_count..(group_idx + 1) * mode_count];
                             let col_base = group_idx * FIELD_RANGE_LANES;
@@ -465,11 +483,11 @@ fn tabulate_field_query(
                         }
                     }
                 }
-                Ok(())
+                crate::cancellation::check()
             };
             let run_chunk =
                 |scratch: &mut Vec<Complex32>, chunk_start: usize, chunk_out: &mut [Complex64]| {
-                    let chunk_rows = chunk_out.len() / range_count.max(1);
+                    let chunk_rows = chunk_out.len() / range_count;
                     let mut offset = 0;
                     while offset < chunk_rows {
                         let count = tile_len.min(chunk_rows - offset);
@@ -483,23 +501,8 @@ fn tabulate_field_query(
                     }
                     Ok(())
                 };
-            let threads = crate::parallelism::threads();
-            if threads == 1 || range_count == 0 {
-                let mut scratch = Vec::new();
-                if range_count == 0 {
-                    for _ in 0..row_count {
-                        crate::cancellation::check()?;
-                    }
-                } else {
-                    run_chunk(&mut scratch, 0, batch_pressure)?;
-                }
-            } else {
-                let row_work = mode_count.max(1).saturating_mul(ranges.len() + 1);
-                let min_group = (crate::parallelism::INLINE_WORK / row_work.max(1)).max(1);
-                let target_group = row_count
-                    .div_ceil(threads.saturating_mul(4))
-                    .clamp(1, tile_len);
-                let group = min_group.max(target_group);
+            let row_work = mode_count.max(1).saturating_mul(ranges.len() + 1);
+            if let Some(group) = field_row_group(row_count, row_work, tile_len) {
                 let chunks = batch_pressure
                     .chunks_mut(group.saturating_mul(range_count))
                     .enumerate()
@@ -510,6 +513,8 @@ fn tabulate_field_query(
                     Vec::new,
                     |scratch, (chunk_start, chunk_out)| run_chunk(scratch, chunk_start, chunk_out),
                 )?;
+            } else {
+                run_chunk(&mut Vec::new(), 0, batch_pressure)?;
             }
         }
     }
@@ -819,6 +824,34 @@ mod field_range_lane_tests {
                 report.diagnostics()[0].message,
                 "field pressure is not finite"
             );
+        }
+    }
+
+    #[test]
+    fn field_row_groups_admit_late_workers_inside_a_solve_window() {
+        use crate::parallelism::{INLINE_WORK, map_window, threads, with_threads};
+        use std::num::NonZeroUsize;
+
+        assert_eq!(field_row_group(32, INLINE_WORK, 8), None);
+        let groups = with_threads(NonZeroUsize::new(2).unwrap(), || {
+            map_window(2, |_| (threads(), field_row_group(32, INLINE_WORK, 8)))
+        });
+        // At least the first solve starts without a loan. Both plan for the window's
+        // two workers, not just the one they own when entering FIELD.
+        assert!(groups.iter().any(|&(available, _)| available == 1));
+        assert!(groups.iter().all(|&(_, group)| group == Some(4)));
+    }
+
+    #[test]
+    fn zero_offset_phase_matches_exp_component_bits() {
+        for offset in [0.0, -0.0] {
+            for im in [1.0, -1.0] {
+                let ik = Complex64::new(-2.0, im);
+                let expected = (ik * offset).exp();
+                let actual = zero_offset_phase(ik, offset);
+                assert_eq!(actual.re.to_bits(), expected.re.to_bits());
+                assert_eq!(actual.im.to_bits(), expected.im.to_bits());
+            }
         }
     }
 

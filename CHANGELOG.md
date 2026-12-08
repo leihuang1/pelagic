@@ -56,8 +56,8 @@ in the [interface contract](docs/development/interface-contract.md).
   bit-for-bit unchanged.
 - **Faster KRAKEN FIELD synthesis kernels and in-place range-independent writes.**
   Adiabatic and coupled range-dependent FIELD now specialize real eigenfunctions
-  without complex-by-complex work or register spills, tile receiver depths
-  against L1-resident range-group tables with reusable per-worker scratch, and
+  to reduce complex arithmetic, tile receiver depths to reuse range-group tables
+  in cache with reusable per-worker scratch, and
   precompute coupled spreading roots per range block. Range-independent FIELD
   now writes rows directly into the result array instead of collecting per-row
   vectors, flattens range-lane phase tables, hoists depth-bracket lookups and

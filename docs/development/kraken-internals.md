@@ -292,14 +292,14 @@ keeping an exact midpoint in the left profile as before. Multiple profiles can s
 block. Groups with at least `MIN_LANE_RANGES` (eight) live ranges use lanes only
 when 16 slots fit; shorter segments, short tails and budget-limited groups use
 the scalar row. Each lane still adds modes in order. Shape sampling, the f32
-complex products and sum, geometric spreading and final f32/f64 conversions
-retain their original grouping; padding is never returned as pressure.
+modal sum, geometric spreading and final f32/f64 conversions retain their
+original order; padding is never returned as pressure.
 
 The range capacity is `max(1, min(table_values, PHASE_TABLE_VALUES) /
 max(largest_mode_count, 1))`. A lane group spends 16 slots including padding; a
 scalar group spends its live length. Thus padding across several profiles cannot
 overrun the amplitude table. `TABLE_VALUES` is 65,536 modal values. Receiver
-rows write directly into the result, so `fill_rows` needs no pressure-row budget.
+rows write directly into the result, so `fill_row_tiles` needs no pressure-row budget.
 As before, an artificially smaller-than-one-mode-vector test budget still admits
 one scalar range. These are per-table bounds, not a total-process memory ceiling.
 
@@ -313,23 +313,26 @@ snapshots, which are released before filling rows. The range capacity uses the
 initial excitation count instead of the largest profile count, since the retained
 adiabatic mode count can only decrease.
 
-Each lane preserves `double(single(base + w * slope))`, the f64 complex product,
-mode order and final f32/f64 conversion. Coherent sums start at +0.0; incoherent
-norm-squared sums start at -0.0, including an empty mode set. Eight lanes keep the
-AVX2 modal-loop accumulators in registers; sixteen spill. Full eight-range groups
-also have a measured margin on M4, unlike shorter groups. The adiabatic row
-iterator yields stack-buffered pressures directly into the result; coupled rows
-write each lane group's pressures into their result slice. The existing
-profile-sampling vectors remain. With multiple threads, one ordered map per range
-block takes disjoint mutable row groups through uncontended per-item mutexes.
-Each item owns `max(1, INLINE_WORK / max(row_work, 1))` contiguous rows, where
-`row_work = len * max(mode_count, 1) * 3`. Short rows thus share bookkeeping and
-adjacent writes; rows at least as costly as `INLINE_WORK` remain separate items.
-The last group may be shorter. The one-thread path needs neither locks nor a
-collection. Each row checks cancellation before computing, even inside a group;
-the group's first error and then the map's first error preserve depth order. Other
-workers may finish writing after an error, but `adiabatic` and `coupled` propagate
-it immediately to `synthesize`, which drops its entire pressure buffer. See the
+Each adiabatic lane preserves `double(single(base + w * slope))`, mode order
+and final f32/f64 conversion. Coherent sums start at +0.0; incoherent
+norm-squared sums start at -0.0, including an empty mode set. Both propagators
+use real products for finite real shapes (positive-zero imaginary parts) and
+finite group factors; adiabatic slopes and weights must also be finite. Within
+a segment, the first exceptional row promotes the tile to complex scratch:
+completed real rows are copied, only that row is resampled, and later rows are
+sampled directly as complex. A nonfinite group uses the complex product even
+when all rows are real.
+
+`fill_row_tiles` reuses each range-group table across depths without requiring
+it to fit in L1. Each worker reuses its heap scratch across tiles. The tile
+length is `clamp(2048 / max(mode_count, 1), 1, 16)`. With multiple threads an
+ordered map takes disjoint groups of full rows. The group size is the larger
+of `max(1, INLINE_WORK / row_work)` and `clamp(ceil(depths / (4 * threads)),
+1, tile_len)`, where `row_work = block_ranges * max(mode_count, 1) * 3`.
+The last group or tile can be shorter. The serial path writes without locks
+or a collection of rows. Cancellation is checked while sampling, before each
+lane group or scalar row during summation, and at tile completion. An error
+discards the entire pressure buffer, including any writes from other workers. See the
 [range-dependent FIELD record](../history/kraken-rd-field-lanes.md#adiabatic-lanes-on-14fd4b1)
 for the new measurements and the earlier, unretained 16-lane prototype.
 No numerical selector or adapter-specific path was added.

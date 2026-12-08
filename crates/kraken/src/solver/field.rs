@@ -373,7 +373,7 @@ fn interpolate(left: Complex32, right: Complex32, w: f64) -> Complex32 {
     single(double(left) + w * double(right - left))
 }
 
-// Receiver depths tiled together against each L1-resident range group.
+// Reuse each range group's table across several receiver depths.
 const MAX_DEPTH_TILE: usize = 16;
 // Target sampled modes per tile (2048 values ≈ 16–32 KiB for base+slope or shapes).
 const TILE_MODAL_VALUES: usize = 2048;
@@ -383,9 +383,8 @@ fn depth_tile_len(mode_count: usize) -> usize {
 }
 
 /// Fill a block of `len` ranges from `start` directly in the result, tiling
-/// receiver depths in each worker so range-group tables stay warm in L1 while
-/// keeping worker scratch off the heap between tiles. Callers discard pressure
-/// on error.
+/// receiver depths for cache reuse. Workers retain their heap scratch between
+/// tiles. Callers discard pressure on error.
 fn fill_row_tiles<S>(
     pressure: &mut [Complex64],
     depths: &[f64],
@@ -404,6 +403,8 @@ fn fill_row_tiles<S>(
             .zip(output.chunks_mut(tile_len.saturating_mul(range_count)))
         {
             tile(scratch, depths, output)?;
+            // Also observe a cancellation during the last sums of the final tile.
+            crate::cancellation::check()?;
         }
         Ok(())
     };
@@ -431,6 +432,7 @@ fn fill_row_tiles<S>(
     )
 }
 
+// Parent scheduler retained only for the independent pre-tiling row/march oracles.
 #[cfg(test)]
 fn fill_rows(
     pressure: &mut [Complex64],
@@ -633,7 +635,21 @@ struct AdiabaticTileScratch {
     slope_re: Vec<f64>,
     base_complex: Vec<Complex64>,
     slope_complex: Vec<Complex64>,
-    row_real: Vec<bool>,
+}
+
+impl AdiabaticTileScratch {
+    fn backfill_real(&mut self, count: usize) {
+        self.base_complex.extend(
+            self.base_re[..count]
+                .iter()
+                .map(|&re| Complex64::new(re, 0.0)),
+        );
+        self.slope_complex.extend(
+            self.slope_re[..count]
+                .iter()
+                .map(|&re| Complex64::new(re, 0.0)),
+        );
+    }
 }
 
 /// Real-eigenfunction fast path: when `base`, `slope`, `weights`, and `table`
@@ -816,17 +832,15 @@ fn adiabatic_tile(
         scratch.slope_re.clear();
         scratch.base_complex.clear();
         scratch.slope_complex.clear();
-        scratch.row_real.clear();
         scratch
             .base_re
             .reserve(tile_depths.saturating_mul(run_modes));
         scratch
             .slope_re
             .reserve(tile_depths.saturating_mul(run_modes));
-        scratch.row_real.reserve(tile_depths);
 
-        let mut any_complex = false;
-        for &depth in depths {
+        let mut real_rows = tile_depths;
+        for (row, &depth) in depths.iter().enumerate() {
             crate::cancellation::check()?;
             let left_at = bracket(&modes[segment], depth);
             let right_at = bracket(&modes[right], depth);
@@ -836,22 +850,28 @@ fn adiabatic_tile(
                 let left = sample_at(left, left_at);
                 let right = sample_at(right, right_at);
                 imag_bits |= left.im.to_bits() | right.im.to_bits();
-                finite &= left.re.is_finite() && right.re.is_finite();
+                let slope = right.re - left.re;
+                finite &= left.re.is_finite() && right.re.is_finite() && slope.is_finite();
                 scratch.base_re.push(f64::from(left.re));
-                scratch.slope_re.push(f64::from(right.re - left.re));
+                scratch.slope_re.push(f64::from(slope));
             }
-            let is_real = imag_bits == 0 && finite;
-            scratch.row_real.push(is_real);
-            any_complex |= !is_real;
+            if imag_bits != 0 || !finite {
+                real_rows = row;
+                break;
+            }
         }
-        if any_complex {
+        let real_tile = real_rows == tile_depths;
+        if !real_tile {
             scratch
                 .base_complex
                 .reserve(tile_depths.saturating_mul(run_modes));
             scratch
                 .slope_complex
                 .reserve(tile_depths.saturating_mul(run_modes));
-            for &depth in depths {
+            // Only complete, verified real rows may be reconstructed with +0i.
+            scratch.backfill_real(real_rows * run_modes);
+            for &depth in &depths[real_rows..] {
+                crate::cancellation::check()?;
                 let left_at = bracket(&modes[segment], depth);
                 let right_at = bracket(&modes[right], depth);
                 for (left, right) in left_modes.iter().zip(right_modes) {
@@ -867,12 +887,17 @@ fn adiabatic_tile(
             .iter()
             .zip(&factors[run_start..run_end])
         {
+            let real_group = real_tile && group_factors.all_finite;
+            if !real_group && scratch.base_complex.is_empty() {
+                scratch.backfill_real(tile_depths * run_modes);
+            }
             match &group_factors.factors {
                 RangeValues::Lanes(table) => {
+                    crate::cancellation::check()?;
                     for row in 0..tile_depths {
                         let base_offset = row * run_modes;
                         let dst = &mut output[row * range_count + group.start..][..group.len];
-                        if group_factors.all_finite && scratch.row_real[row] {
+                        if real_group {
                             let (re, im) = adiabatic_lanes_real(
                                 &scratch.base_re[base_offset..][..run_modes],
                                 &scratch.slope_re[base_offset..][..run_modes],
@@ -884,15 +909,6 @@ fn adiabatic_tile(
                                 *out = Complex64::new(f64::from(re[lane]), f64::from(im[lane]));
                             }
                         } else {
-                            if scratch.base_complex.is_empty() {
-                                // Only reachable when group_factors has non-finite values.
-                                scratch.base_complex.extend(
-                                    scratch.base_re.iter().map(|&re| Complex64::new(re, 0.0)),
-                                );
-                                scratch.slope_complex.extend(
-                                    scratch.slope_re.iter().map(|&re| Complex64::new(re, 0.0)),
-                                );
-                            }
                             let values = adiabatic_lanes(
                                 &scratch.base_complex[base_offset..][..run_modes],
                                 &scratch.slope_complex[base_offset..][..run_modes],
@@ -908,8 +924,9 @@ fn adiabatic_tile(
                     let count = table.len() / group.len;
                     for row in 0..tile_depths {
                         let base_offset = row * run_modes;
+                        crate::cancellation::check()?;
                         let dst = &mut output[row * range_count + group.start..][..group.len];
-                        if group_factors.all_finite && scratch.row_real[row] {
+                        if real_group {
                             adiabatic_scalar_real(
                                 &scratch.base_re[base_offset..][..run_modes],
                                 &scratch.slope_re[base_offset..][..run_modes],
@@ -920,14 +937,6 @@ fn adiabatic_tile(
                                 dst,
                             );
                         } else {
-                            if scratch.base_complex.is_empty() {
-                                scratch.base_complex.extend(
-                                    scratch.base_re.iter().map(|&re| Complex64::new(re, 0.0)),
-                                );
-                                scratch.slope_complex.extend(
-                                    scratch.slope_re.iter().map(|&re| Complex64::new(re, 0.0)),
-                                );
-                            }
                             let base = &scratch.base_complex[base_offset..][..run_modes];
                             let slope = &scratch.slope_complex[base_offset..][..run_modes];
                             for (i, value) in dst.iter_mut().enumerate().take(group.len) {
@@ -1171,7 +1180,6 @@ struct CoupledGroup {
 struct CoupledTileScratch {
     shapes_re: Vec<f32>,
     shapes_complex: Vec<Complex32>,
-    row_real: Vec<bool>,
 }
 
 /// Real-eigenfunction fast path for coupled mode summation: halves inner-loop
@@ -1253,14 +1261,12 @@ fn coupled_tile(
 
         scratch.shapes_re.clear();
         scratch.shapes_complex.clear();
-        scratch.row_real.clear();
         scratch
             .shapes_re
             .reserve(tile_depths.saturating_mul(run_modes));
-        scratch.row_real.reserve(tile_depths);
 
-        let mut any_complex = false;
-        for &depth in depths {
+        let mut real_rows = tile_depths;
+        for (row, &depth) in depths.iter().enumerate() {
             crate::cancellation::check()?;
             let at = bracket(set, depth);
             let mut imag_bits = 0_u32;
@@ -1271,15 +1277,23 @@ fn coupled_tile(
                 finite &= s.re.is_finite();
                 scratch.shapes_re.push(s.re);
             }
-            let is_real = imag_bits == 0 && finite;
-            scratch.row_real.push(is_real);
-            any_complex |= !is_real;
+            if imag_bits != 0 || !finite {
+                real_rows = row;
+                break;
+            }
         }
-        if any_complex {
+        let real_tile = real_rows == tile_depths;
+        if !real_tile {
             scratch
                 .shapes_complex
                 .reserve(tile_depths.saturating_mul(run_modes));
-            for &depth in depths {
+            scratch.shapes_complex.extend(
+                scratch.shapes_re[..real_rows * run_modes]
+                    .iter()
+                    .map(|&re| Complex32::new(re, 0.0)),
+            );
+            for &depth in &depths[real_rows..] {
+                crate::cancellation::check()?;
                 let at = bracket(set, depth);
                 for mode in seg_modes {
                     scratch.shapes_complex.push(sample_at(mode, at));
@@ -1292,21 +1306,23 @@ fn coupled_tile(
             .zip(&amplitudes[run_start..run_end])
         {
             let sqrts = &range_sqrt[group.start - block_start..][..group.len];
+            let real_group = real_tile && group_amp.all_finite;
+            if !real_group && scratch.shapes_complex.is_empty() {
+                scratch
+                    .shapes_complex
+                    .extend(scratch.shapes_re.iter().map(|&re| Complex32::new(re, 0.0)));
+            }
             match &group_amp.amplitudes {
                 RangeValues::Lanes(table) => {
+                    crate::cancellation::check()?;
                     for row in 0..tile_depths {
                         let base_offset = row * run_modes;
-                        let (re, im) = if group_amp.all_finite && scratch.row_real[row] {
+                        let (re, im) = if real_group {
                             coupled_lanes_real(
                                 &scratch.shapes_re[base_offset..][..run_modes],
                                 table,
                             )
                         } else {
-                            if scratch.shapes_complex.is_empty() {
-                                scratch.shapes_complex.extend(
-                                    scratch.shapes_re.iter().map(|&re| Complex32::new(re, 0.0)),
-                                );
-                            }
                             coupled_lanes_complex(
                                 &scratch.shapes_complex[base_offset..][..run_modes],
                                 table,
@@ -1323,7 +1339,8 @@ fn coupled_tile(
                     for row in 0..tile_depths {
                         let base_offset = row * run_modes;
                         let values = &mut output[row * range_count + group.start..][..group.len];
-                        if group_amp.all_finite && scratch.row_real[row] {
+                        crate::cancellation::check()?;
+                        if real_group {
                             let shapes = &scratch.shapes_re[base_offset..][..run_modes];
                             for (i, &sqrt_r) in sqrts.iter().enumerate() {
                                 let terms = &table[i * count..(i + 1) * count];
@@ -1336,11 +1353,6 @@ fn coupled_tile(
                                 values[i] = finish(Complex32::new(re, im), sqrt_r);
                             }
                         } else {
-                            if scratch.shapes_complex.is_empty() {
-                                scratch.shapes_complex.extend(
-                                    scratch.shapes_re.iter().map(|&re| Complex32::new(re, 0.0)),
-                                );
-                            }
                             let shapes = &scratch.shapes_complex[base_offset..][..run_modes];
                             for (i, &sqrt_r) in sqrts.iter().enumerate() {
                                 let terms = &table[i * count..(i + 1) * count];
@@ -1744,16 +1756,20 @@ mod range_lane_tests {
         for threads in [1, 4] {
             let mut pressure = vec![Complex64::new(-1.0, -0.0); expected.len()];
             crate::parallelism::with_threads(NonZeroUsize::new(threads).unwrap(), || {
-                fill_rows(
+                fill_row_tiles(
                     &mut pressure,
                     &depths,
                     7,
                     (2, 3),
-                    usize::MAX,
-                    |depth, output| {
-                        for (ir, value) in (0..3).zip(output) {
-                            *value = Complex64::new(depth, f64::from(ir));
+                    32,
+                    || (),
+                    |(), depths, output| {
+                        for (&depth, row) in depths.iter().zip(output.chunks_mut(7)) {
+                            for (ir, value) in (0..3).zip(&mut row[2..5]) {
+                                *value = Complex64::new(depth, f64::from(ir));
+                            }
                         }
+                        Ok(())
                     },
                 )
                 .unwrap();
@@ -1763,7 +1779,7 @@ mod range_lane_tests {
     }
 
     #[test]
-    fn direct_and_grouped_rows_keep_cancellation_before_the_next_row() {
+    fn cancellation_during_evaluation_of_the_final_tile_is_reported() {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -1774,27 +1790,27 @@ mod range_lane_tests {
             let report = crate::cancellation::with_token(token.clone(), || {
                 crate::parallelism::with_threads(NonZeroUsize::new(threads).unwrap(), || {
                     // Tiny rows share one remainder group, inline even with a parallel budget.
-                    fill_rows(
+                    fill_row_tiles(
                         &mut pressure,
                         &[1.0, 2.0, 3.0],
                         2,
                         (0, 2),
                         1,
-                        |depth, output| {
-                            if depth >= 2.0 {
+                        || (),
+                        |(), depths, output| {
+                            assert_eq!(depths.len(), 3);
+                            for (&depth, row) in depths.iter().zip(output.chunks_mut(2)) {
+                                row.fill(Complex64::new(depth, 0.0));
                                 token.store(true, Ordering::Relaxed);
                             }
-                            output.fill(Complex64::new(depth, 0.0));
+                            Ok(())
                         },
                     )
                 })
             })
             .unwrap_err();
             assert_eq!(report.diagnostics()[0].code, "KR0304");
-            let mut expected = vec![Complex64::new(-1.0, 0.0); 6];
-            expected[..2].fill(Complex64::new(1.0, 0.0));
-            expected[2..4].fill(Complex64::new(2.0, 0.0));
-            assert_eq!(bits(&pressure), bits(&expected));
+            // No contract for the contents of pressure on error.
             assert!(!crate::cancellation::cancelled());
         }
     }
@@ -1813,34 +1829,38 @@ mod range_lane_tests {
             crate::cancellation::with_token(token.clone(), || {
                 crate::parallelism::with_threads(NonZeroUsize::new(4).unwrap(), || {
                     // Above INLINE_WORK: four groups must run together, including g > 1.
-                    fill_rows(
+                    fill_row_tiles(
                         &mut pressure,
                         &depths,
                         11,
                         (3, 5),
                         mode_count,
-                        |depth, output| {
+                        || (),
+                        |(), depths, output| {
                             assert_eq!(crate::parallelism::threads(), 1);
                             assert!(Arc::ptr_eq(
                                 &crate::cancellation::current().unwrap(),
                                 &token
                             ));
-                            calls
-                                .lock()
-                                .unwrap()
-                                .push((depth, std::thread::current().id()));
-                            let deadline =
-                                std::time::Instant::now() + std::time::Duration::from_secs(30);
-                            while calls.lock().unwrap().len() < 4 {
-                                assert!(
-                                    std::time::Instant::now() < deadline,
-                                    "groups did not run in parallel"
-                                );
-                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            for (&depth, row) in depths.iter().zip(output.chunks_mut(11)) {
+                                calls
+                                    .lock()
+                                    .unwrap()
+                                    .push((depth, std::thread::current().id()));
+                                let deadline =
+                                    std::time::Instant::now() + std::time::Duration::from_secs(30);
+                                while calls.lock().unwrap().len() < 4 {
+                                    assert!(
+                                        std::time::Instant::now() < deadline,
+                                        "groups did not run in parallel"
+                                    );
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                for (range, value) in (0..5).zip(&mut row[3..8]) {
+                                    *value = Complex64::new(depth, f64::from(range));
+                                }
                             }
-                            for (range, value) in (0..5).zip(output) {
-                                *value = Complex64::new(depth, f64::from(range));
-                            }
+                            Ok(())
                         },
                     )
                     .unwrap();
@@ -1884,13 +1904,14 @@ mod range_lane_tests {
     #[should_panic(expected = "assertion `left == right` failed")]
     fn short_pressure_buffer_is_rejected_before_evaluating_rows() {
         crate::parallelism::with_threads(NonZeroUsize::new(4).unwrap(), || {
-            fill_rows(
+            fill_row_tiles(
                 &mut [Complex64::new(0.0, 0.0); 4],
                 &[1.0, 2.0, 3.0],
                 2,
                 (0, 2),
                 1,
-                |_, _| panic!("row evaluated before buffer length check"),
+                || (),
+                |(), _, _| panic!("tile evaluated before buffer length check"),
             )
             .unwrap();
         });
@@ -2425,19 +2446,108 @@ mod range_lane_tests {
         }
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn real_adiabatic_tile_matches_scalar_including_zero_signed_and_non_finite() {
+    // Compare a single scalar or lane group against the independent complex row.
+    // Only the NaN classification, not a particular NaN payload, is portable.
+    fn check_adiabatic_group(
+        group: &RangeGroup,
+        modes: &[ModeSet],
+        depths: &[f64],
+        terms: &[Complex64],
+        incoherent: bool,
+    ) -> AdiabaticTileScratch {
+        let mut table = RangeValues::new(group, terms.len());
+        for lane in 0..group.len {
+            table.push_range(lane, terms.iter().copied());
+        }
+        let factors = AdiabaticGroup {
+            weights: [0.5; ADIABATIC_RANGE_LANES],
+            all_finite: table.all_finite(),
+            factors: table,
+        };
+        let steps: Vec<_> = (0..group.len)
+            .map(|_| AdiabaticRange {
+                segment: 0,
+                right: 1,
+                range: 1.0,
+                w: 0.5,
+                terms: terms.to_vec(),
+            })
+            .collect();
+        let mut actual = vec![Complex64::default(); depths.len() * group.len];
+        let mut scratch = AdiabaticTileScratch::default();
+        adiabatic_tile(
+            &mut scratch,
+            std::slice::from_ref(group),
+            &[factors],
+            modes,
+            depths,
+            group.len,
+            incoherent,
+            &mut actual,
+        )
+        .unwrap();
+        let expected = depths
+            .iter()
+            .flat_map(|&z| scalar_adiabatic_row(&steps, modes, z, incoherent));
+        for (a, e) in actual.iter().zip(expected) {
+            for (a, e) in [(a.re, e.re), (a.im, e.im)] {
+                if e.is_nan() {
+                    assert!(a.is_nan());
+                } else {
+                    assert_eq!(a.to_bits(), e.to_bits());
+                }
+            }
+        }
+        scratch
+    }
+
+    fn profiles_ad() -> FieldCase {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ProfilesAd");
-        let case = crate::legacy::load_field_cases(
+        crate::legacy::load_field_cases(
             root.with_extension("env"),
             root.with_extension("flp"),
             crate::ModeSolver::Kraken,
         )
         .unwrap()
-        .remove(0);
+        .remove(0)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn real_adiabatic_tile_matches_scalar_including_zero_signed_and_non_finite() {
+        let case = profiles_ad();
         let solved = solve_field(&case).unwrap();
+        let max = f64::from(f32::MAX);
+        for (left, right, term) in [
+            (0.0, 0.0, Complex64::new(f64::INFINITY, 1.0)),
+            (f64::NAN, 1.0, Complex64::new(2.0, 1.0)),
+            (-max, max, Complex64::new(2.0, 1.0)),
+        ] {
+            let mut modes = solved.modes[..2].to_vec();
+            for (set, re) in modes.iter_mut().zip([left, right]) {
+                set.sampled_depths_m = vec![75.0];
+                set.modes.truncate(1);
+                set.modes[0].eigenfunction = vec![Complex64::new(re, 0.0)];
+            }
+            for len in [1, ADIABATIC_RANGE_LANES] {
+                let group = RangeGroup {
+                    start: 0,
+                    len,
+                    segment: 0,
+                    lanes: len > 1,
+                };
+                for incoherent in [false, true] {
+                    let scratch =
+                        check_adiabatic_group(&group, &modes, &[75.0], &[term], incoherent);
+                    assert_eq!(
+                        scratch.base_complex.len(),
+                        1,
+                        "nonfinite case must use the complex product"
+                    );
+                }
+            }
+        }
         let depths: Vec<f64> = (0..37).map(|i| f64::from(i) * 3.0 - 5.0).collect();
         for count in [0, 1, 19] {
             let mut modes = solved.modes.clone();
@@ -2545,6 +2655,101 @@ mod range_lane_tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn solve_field_reports_nonfinite_receiver_interpolation() {
+        let original = profiles_ad();
+        let profiles = original
+            .profiles
+            .into_iter()
+            .map(|case| {
+                let mut input = case.into_definition();
+                // Valid f64 depths, but the first pair collapses in FIELD's f32 bracket.
+                input.mode_sample_depths_m = vec![50.0, 50.0_f64.next_up(), 75.0];
+                input.receiver_depths_m = vec![50.0];
+                input.receiver_offsets_m = vec![0.0];
+                Case::from_definition(input).unwrap()
+            })
+            .collect();
+        let case =
+            FieldCase::new(profiles, original.ranges_m, FieldPropagation::Adiabatic).unwrap();
+        let report = solve_field(&case).unwrap_err();
+        assert_eq!(report.diagnostics()[0].code, "KR0302");
+        assert_eq!(
+            report.diagnostics()[0].message,
+            "field pressure is not finite"
+        );
+    }
+
+    #[test]
+    fn late_complex_mode_in_middle_row_promotes_both_tiles() {
+        let case = profiles_ad();
+        let mut modes = solve_field(&case).unwrap().modes;
+        let depths = [0.0, 1.0, 2.0];
+        let terms = [
+            Complex64::new(1.0, 2.0),
+            Complex64::new(-2.0, 3.0),
+            Complex64::new(4.0, -5.0),
+        ];
+        for (set, delta) in modes.iter_mut().zip([0.0, 0.5]) {
+            set.sampled_depths_m = depths.to_vec();
+            set.modes = vec![set.modes[0].clone(); 3];
+            for (mode, n) in set.modes.iter_mut().zip(1..=3) {
+                let base = f64::from(n) + delta;
+                mode.eigenfunction = vec![
+                    Complex64::new(base, 0.0),
+                    Complex64::new(-base, if n == 3 { 1.0 } else { 0.0 }),
+                    Complex64::new(2.0 * base, 0.0),
+                ];
+            }
+        }
+        for len in [1, ADIABATIC_RANGE_LANES] {
+            let group = RangeGroup {
+                start: 0,
+                len,
+                segment: 0,
+                lanes: len > 1,
+            };
+            for incoherent in [false, true] {
+                let scratch = check_adiabatic_group(&group, &modes, &depths, &terms, incoherent);
+                assert!(
+                    scratch.base_re.len() <= 2 * terms.len(),
+                    "suffix should only be sampled as complex"
+                );
+            }
+            let mut amplitudes = RangeValues::new(&group, terms.len());
+            for lane in 0..len {
+                amplitudes.push_range(lane, terms.iter().copied().map(single));
+            }
+            let mut scratch = CoupledTileScratch::default();
+            let mut output = vec![Complex64::default(); depths.len() * len];
+            coupled_tile(
+                &mut scratch,
+                &[group],
+                &[CoupledGroup {
+                    amplitudes,
+                    all_finite: true,
+                }],
+                &modes,
+                &case.profiles[0],
+                &[1.0; ADIABATIC_RANGE_LANES][..len],
+                0,
+                &depths,
+                len,
+                &mut output,
+            )
+            .unwrap();
+            assert!(scratch.shapes_re.len() <= 2 * terms.len());
+            for (&depth, row) in depths.iter().zip(output.chunks_exact(len)) {
+                let sum: Complex32 = terms
+                    .iter()
+                    .zip(&modes[0].modes)
+                    .map(|(&a, m)| single(a) * sample(&modes[0], m, depth))
+                    .sum();
+                assert_eq!(bits(row), bits(&vec![double(sum); len]));
             }
         }
     }
