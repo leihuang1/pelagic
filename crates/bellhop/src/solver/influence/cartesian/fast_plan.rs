@@ -28,6 +28,22 @@ const PHASE_REANCHOR_INTERVAL: usize = 64;
 /// re-anchoring directly from `exp`.
 const GAUSS_REANCHOR_INTERVAL: usize = 64;
 
+// For the stored r0, dr, E_k = exp(-0.5*(r0+k*dr)^2) = E0 * M0^k * C^T,
+// T=k(k-1)/2. Bound log-relative error with u=EPS/2, h(x)=-ln(1-x).
+// |r0|<=4 and |r0*dr|+dr²/2<16: rounding the E0, M0, C arguments costs
+// <=9u, 33u, 9u respectively (absolute, including tiny products rounding to 0).
+// Each exp on [-8,0] costs <=h(4*EPS) under the certified libm premise. The
+// optional reciprocal costs h(u), propagated k times; rounding the M and E
+// multiplies costs (T+k)*h(u). Thus the absolute log error is bounded by
+// L=(9+33k+9T)*u + (1+k+T)*h(4*EPS) + (T+2k)*h(u).
+// expm1(L)<19530*EPS at k<=64. At fixed q the reference and cancelled
+// prefactors together cost <32*h(u) (products, divisions, reciprocals, sqrt),
+// within the slack. q mismatch and the reference exp are budgeted in amp_err.
+const GAUSS_STEP_ERR: f64 = {
+    assert!(GAUSS_REANCHOR_INTERVAL <= 64);
+    25_000.0 * f64::EPSILON
+};
+
 /// Safe normal floating-point range for fast-algebra inputs so no eliminated
 /// intermediate (`speed / abs_q`, `q0 / abs_q`, `sigma * spreading`,
 /// `constant^2`, or `dtheta`) can overflow, underflow, or enter subnormals.
@@ -113,10 +129,26 @@ fn gauss_anchor_values(
     half_dr_sq: f64,
 ) -> (f64, f64, usize) {
     if steps == 0 {
-        let m = (-(prev_m * dr) - half_dr_sq).exp();
-        (prev_e * m, m, 1)
+        let d = -(prev_m * dr) - half_dr_sq;
+        if (-8.0..=0.0).contains(&d) {
+            let m = d.exp();
+            return (prev_e * m, m, 1);
+        }
+        if (0.0..=8.0).contains(&d) {
+            let m = 1.0 / (-d).exp();
+            return (prev_e * m, m, 1);
+        }
+    }
+    // interior requires 4*floor - distance > miss_margin >= 64*EPS*4*floor,
+    // more than the rounding of 1/floor and distance*inv_floor. Guard even a
+    // direct caller outside that invariant rather than extrapolate the libm bound.
+    let arg = -0.5 * signed_r * signed_r;
+    if (-8.0..=0.0).contains(&arg) {
+        (arg.exp(), signed_r, 0)
     } else {
-        ((-0.5 * signed_r * signed_r).exp(), signed_r, 0)
+        // A NaN interval cannot certify: use the common exact fallback for this
+        // hit and reset the chain so the next valid hit is a fresh anchor.
+        (f64::NAN, 0.0, usize::MAX)
     }
 }
 
@@ -189,7 +221,7 @@ pub(super) struct GaussStep {
     pub(super) half_dr_sq: f64,
     pub(super) c_step: f64,
     pub(super) near_base: f64,
-    base_err: f64,
+    grid_drift: f64,
 }
 
 /// Advances `exp(-0.5 * r_k^2)` across consecutive near-field uniform depths
@@ -232,8 +264,10 @@ impl GaussRecurrence {
             self.m *= self.c_step;
             self.e *= self.m;
             self.steps += 1;
-            self.e
+            observe!(|t| t.gauss_recurrence_steps += 1);
         } else {
+            observe!(|t| t.gauss_reanchors_after_interval +=
+                usize::from(self.steps == GAUSS_REANCHOR_INTERVAL));
             (self.e, self.m, self.steps) = gauss_anchor_values(
                 self.steps,
                 self.m,
@@ -242,11 +276,13 @@ impl GaussRecurrence {
                 self.dr,
                 self.half_dr_sq,
             );
-            self.e
+            observe!(|t| t.gauss_recurrence_steps += usize::from(self.steps == 1));
         }
+        self.e
     }
 }
 
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub(super) fn compute_gauss_step(
     grid: UniformDepthGrid,
     normal_z: f64,
@@ -266,28 +302,21 @@ pub(super) fn compute_gauss_step(
         return None;
     }
     let dr = (grid.dz * normal_z) * inv_floor;
-    if !dr.is_finite() || dr.abs() > 8.0 {
-        return None;
-    }
     let dr_sq = dr * dr;
-    let half_dr_sq = 0.5 * dr_sq;
-    let c_step = (-dr_sq).exp();
-    #[allow(clippy::cast_precision_loss)]
-    let grid_gauss_err =
-        4.5 * (GAUSS_REANCHOR_INTERVAL as f64) * (dr.abs() / grid.dz) * grid.max_step_err;
-    if !grid_gauss_err.is_finite() || grid_gauss_err > 1.0e-10 {
+    if !(dr_sq <= 8.0) {
         return None;
     }
-    // Over m <= 64 steps, accumulated rounding in `c_step` (`<= 4*dr^2` + libm),
-    // `M_0`, `E_0`, repeated multiplies, and `near_base * sqrt(|q|)` stays strictly
-    // inside this relative envelope.
-    let step_err = (8500.0 * dr_sq + 1100.0 * dr.abs() + 12_000.0) * f64::EPSILON;
+    #[allow(clippy::cast_precision_loss)]
+    let grid_drift = (GAUSS_REANCHOR_INTERVAL as f64) * (dr.abs() / grid.dz) * grid.max_step_err;
+    if !(4.5 * grid_drift <= 1.0e-10) {
+        return None;
+    }
     Some(GaussStep {
         dr,
-        half_dr_sq,
-        c_step,
+        half_dr_sq: 0.5 * dr_sq,
+        c_step: (-dr_sq).exp(),
         near_base,
-        base_err: grid_gauss_err + step_err,
+        grid_drift,
     })
 }
 
@@ -382,6 +411,8 @@ pub(super) struct FastRangePlan {
     /// Upper bound on coherent `(re, im)` error relative to `|amplitude|` (Gaussian)
     /// or `|constant|` (Hat), covering amplitude, weight, and recurrence phase.
     pub(super) coherent_err: f64,
+    /// Phase-only kernel tolerance; far hits incur no Gaussian recurrence error.
+    pub(super) far_coherent_err: f64,
     pub(super) caustic_shift: bool,
     pub(super) use_gauss_recurrence: bool,
 }
@@ -480,29 +511,41 @@ pub(super) fn range_fast_field_plan<B: BeamProfile>(
     }
 
     let q_rel = 4.0 * f64::EPSILON * (q_scale_max / min_abs_q);
-    let mut use_gauss_recurrence = false;
     let amp_err = if B::IS_HAT {
         1.52 * q_rel + 12.0 * f64::EPSILON
     } else {
         // At 4 sigma, |d ln(weight)/d ln(sigma)| <= 16 for the exponential.
         // The 80*EPSILON budget includes both libm exp errors (up to 8 ULP total).
-        let mut base = 18.0 * q_rel + 80.0 * f64::EPSILON;
-        if let Some(gauss) = fast.gauss {
-            let normal_proj_scale = (ctx.range_dot_n.abs() + depth_scale * segment.normal[1].abs())
-                * segment.profile.inv_floor();
-            #[allow(clippy::cast_precision_loss)]
-            let arg_gauss_err = 18.0
-                * f64::EPSILON
-                * (normal_proj_scale + (GAUSS_REANCHOR_INTERVAL as f64) * gauss.dr.abs());
-            let gauss_err = gauss.base_err + arg_gauss_err;
-            if gauss_err <= 1.0e-7 {
-                base += gauss_err;
-                use_gauss_recurrence = true;
-            }
-        }
-        base
+        18.0 * q_rel + 80.0 * f64::EPSILON
     };
-    let coherent_err = 1.1 * (amp_err + phase_err) + 8.0 * f64::EPSILON;
+    let envelope = |amp| 1.1 * (amp + phase_err) + 8.0 * f64::EPSILON;
+    let far_coherent_err = envelope(amp_err);
+    let mut coherent_err = far_coherent_err;
+    let mut use_gauss_recurrence = false;
+    if !B::IS_HAT
+        && min_abs_q * ctx.inv_abs_q0 < segment.profile.floor()
+        && let Some(gauss) = fast.gauss
+    {
+        let normal_proj_scale = (ctx.range_dot_n.abs() + depth_scale * segment.normal[1].abs())
+            * segment.profile.inv_floor();
+        // Budget both endpoint projections (subtract, multiply, add, scale),
+        // and k rounded dr steps. The unit term covers absolute underflow errors
+        // even after scaling by inv_floor <= 1e40. For |r|<=4 the log change
+        // is <=4*delta_r + delta_r²/2; at the admitted cutoff 4.5*delta_r
+        // covers expm1 of that change and its product with the step error.
+        // Consecutive interior hits therefore keep E near [exp(-8),1] and
+        // their ratios normal; the recurrence multiply bounds apply throughout.
+        #[allow(clippy::cast_precision_loss)]
+        let delta_r = gauss.grid_drift
+            + 6.0
+                * f64::EPSILON
+                * (1.0 + normal_proj_scale + (GAUSS_REANCHOR_INTERVAL as f64) * gauss.dr.abs());
+        let gauss_err = GAUSS_STEP_ERR + 4.5 * delta_r;
+        if gauss_err <= 1.0e-8 {
+            coherent_err = envelope(amp_err + gauss_err);
+            use_gauss_recurrence = true;
+        }
+    }
     if !(coherent_err <= 1.0e-5) {
         return None;
     }
@@ -527,10 +570,12 @@ pub(super) fn range_fast_field_plan<B: BeamProfile>(
         // `|amplitude| >= 3.3e-4 * min_constant * min_scale_w`.
         3.3e-4 * ((min_abs_q * ctx.inv_abs_q0) * segment.profile.inv_floor()).min(1.0)
     };
-    let tol_factor = base_const * min_scale_w * coherent_err;
+    // Use the smaller tolerance even in mixed windows: the signed-zero
+    // premise must hold for the actual interval passed on every far hit.
+    let tol_factor = base_const * min_scale_w * far_coherent_err;
     // Require `normal_f32_range` for `certified_complex32_normal`:
     // - `base_const^2 <= 1e36 * min_abs_q` => `|re|, |im| <= 1e18` (finite `f32`, far below `f32::MAX`),
-    // - `(base_const * min_scale_w * coherent_err)^2 >= 1e-84 * max_abs_q` =>
+    // - `(base_const * min_scale_w * far_coherent_err)^2 >= 1e-84 * max_abs_q` =>
     //   `tol >= 1e-42 >> 0.5 * f32::MIN_SUBNORMAL` (cannot straddle `-0.0`/`+0.0`).
     // Checking squared inequalities avoids `sqrt` and `fdiv` per range.
     if !(base_const_sq <= 1.0e36 * min_abs_q && tol_factor * tol_factor >= 1.0e-84 * max_abs_q) {
@@ -541,6 +586,7 @@ pub(super) fn range_fast_field_plan<B: BeamProfile>(
     Some(FastRangePlan {
         miss_margin,
         coherent_err,
+        far_coherent_err,
         caustic_shift,
         use_gauss_recurrence,
     })

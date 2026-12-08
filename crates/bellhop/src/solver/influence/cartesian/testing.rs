@@ -8,6 +8,8 @@ pub(in crate::solver) struct FastPathTelemetry {
     pub(in crate::solver) caustic_rotation_steps: usize,
     pub(in crate::solver) caustic_rotation_anchors: usize,
     pub(in crate::solver) fast_far_field_hits: usize,
+    pub(in crate::solver) gauss_recurrence_steps: usize,
+    pub(in crate::solver) gauss_reanchors_after_interval: usize,
     pub(in crate::solver) fast_near_field_hits: usize,
     pub(in crate::solver) fast_plan_attempts: usize,
     pub(in crate::solver) certified_field_hits: usize,

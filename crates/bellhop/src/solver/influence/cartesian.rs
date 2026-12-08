@@ -147,17 +147,16 @@ enum FastWindowOutcome {
 fn eval_certified_coherent_value(
     fraction: f64,
     amplitude: f64,
-    coherent_err_scale: f64,
+    tol: f64,
     base_phase: f64,
     delta_time: Complex64,
     ctx: &RangeHitContext<'_>,
-    plan: FastRangePlan,
+    caustic_shift: bool,
     recurrence: &mut PhaseRecurrence,
 ) -> Option<Complex32> {
-    let (cos, sin) = recurrence.next(plan.caustic_shift, base_phase, || {
+    let (cos, sin) = recurrence.next(caustic_shift, base_phase, || {
         ctx.angular_frequency * (ctx.previous.travel_time_s.re + fraction * delta_time.re)
     })?;
-    let tol = coherent_err_scale * plan.coherent_err;
     certified_complex32_normal(amplitude * cos, amplitude * sin, tol)
 }
 
@@ -275,7 +274,7 @@ impl<B: BeamProfile> Segment<B> {
             let normal_distance = signed_normal.abs();
             let abs_q = (p_q + fraction * self.delta_q).abs();
             let geometric = abs_q * ctx.inv_abs_q0;
-            let amplitude = if geometric < floor {
+            let (amplitude, tol) = if geometric < floor {
                 match profile::interior(cutoff_floor - normal_distance, plan.miss_margin) {
                     Err(profile::Edge::Miss) => {
                         recurrence.skip();
@@ -294,7 +293,8 @@ impl<B: BeamProfile> Segment<B> {
                     Ok(_) => {
                         observe!(|t| t.fast_near_field_hits += 1);
                         let e = gauss.next(signed_normal * inv_floor);
-                        (near_base * abs_q.sqrt()) * e
+                        let amplitude = (near_base * abs_q.sqrt()) * e;
+                        (amplitude, amplitude.abs() * plan.coherent_err)
                     }
                 }
             } else {
@@ -314,11 +314,12 @@ impl<B: BeamProfile> Segment<B> {
                     }
                     Ok(_) => {
                         observe!(|t| t.fast_far_field_hits += 1);
-                        profile::gaussian_far_field_amplitude(
+                        profile::gaussian_far_field_sample(
                             fast.base_const,
                             abs_q,
                             geometric,
                             normal_distance,
+                            plan.far_coherent_err,
                         )
                     }
                 }
@@ -327,11 +328,11 @@ impl<B: BeamProfile> Segment<B> {
             if let Some(v) = eval_certified_coherent_value(
                 fraction,
                 amplitude,
-                amplitude.abs(),
+                tol,
                 self.base_phase,
                 self.delta_time,
                 ctx,
-                plan,
+                plan.caustic_shift,
                 &mut recurrence,
             ) {
                 observe!(|t| t.certified_field_hits += 1);
@@ -393,11 +394,11 @@ impl<B: BeamProfile> Segment<B> {
                     if let Some(v) = eval_certified_coherent_value(
                         fraction,
                         amplitude,
-                        err_scale,
+                        err_scale * plan.coherent_err,
                         self.base_phase,
                         self.delta_time,
                         ctx,
-                        plan,
+                        plan.caustic_shift,
                         &mut recurrence,
                     ) {
                         observe!(|t| t.certified_field_hits += 1);

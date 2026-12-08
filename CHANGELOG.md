@@ -25,8 +25,8 @@ in the [interface contract](docs/development/interface-contract.md).
   recurrence.** Coherent lossless Cartesian geometric-Gaussian beams on uniform
   receiver depth grids now advance the near-field Gaussian envelope
   `exp(-0.5 * r^2)` across consecutive depths with a second-order multiplicative
-  recurrence (re-anchored every 64 hits with lazy two-hit startup and
-  algebraically cancelled near-field scaling), gated by an interval-certified
+  recurrence (re-anchored after at most 64 recurrence steps with lazy two-hit
+  startup and algebraically cancelled near-field scaling), gated by an interval-certified
   `f32` rounding bound and the existing exact fallback and certified-target
   guard. Solver-only timings (indicative, default release build): on an Apple M4
   Pro (1–14 threads), `elastic-bottom` runs 1.32–1.35 times faster, `munk-tl`

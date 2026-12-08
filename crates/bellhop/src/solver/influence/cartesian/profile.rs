@@ -19,18 +19,19 @@ pub(super) fn interior(diff: f64, margin: f64) -> Result<f64, Edge> {
     }
 }
 
-/// Outlined far-field Gaussian amplitude so `exp` and divisions stay off the
-/// hot near-field recurrence path.
+/// Keep the far-field `exp`, divisions and separate tolerance off the near-field path.
 #[inline(never)]
-pub(super) fn gaussian_far_field_amplitude(
+pub(super) fn gaussian_far_field_sample(
     base: f64,
     abs_q: f64,
     geometric: f64,
     distance: f64,
-) -> f64 {
+    coherent_err: f64,
+) -> (f64, f64) {
     let ratio = distance / geometric;
     let constant = base / abs_q.sqrt();
-    constant * (-0.5 * ratio * ratio).exp()
+    let amplitude = constant * (-0.5 * ratio * ratio).exp();
+    (amplitude, amplitude.abs() * coherent_err)
 }
 
 pub(super) trait BeamProfile: Copy {
