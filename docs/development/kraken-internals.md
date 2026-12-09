@@ -203,31 +203,37 @@ mode-count and thread-invariance checks, and indicative timings.
 ### Mode-shape scratch
 
 Real KRAKEN shares each mesh's off-diagonal coefficients and their ordered absolute
-sum across its roots. Each shape worker owns four zero-initialized vectors: paired
-inverse-iteration factor rows (`a`, `b`), one byte of pivot bits per row, iterates,
-and one scalar gather buffer for normalization and sampling. Four fluid roots share
-a row-major pass; scalar shapes use the same kernel at width one. Diagonals are
-computed in depth order across all fluid layers, without per-row layer searches,
-first for their absolute sum and again for elimination. Boundary and interface
-arithmetic keeps its original operation order.
+sum across its roots. Each shape worker owns two zero-initialized vectors: paired
+inverse-iteration factor rows (`a`, `b`, where back-substitution overwrites `a`
+with the iterate `phi` in place) and one byte of pivot bits per row. Four or eight
+fluid roots share a row-major pass. Eight lanes require more than four roots per
+currently available thread and enough of the 64 MiB lane allowance for every
+worker the eight-lane map could start, including later loans. This worker limit
+takes the batch count and inline-work cutoff into account. Workers pad short
+trailing chunks inside their lane scratch; scalar shapes use the same kernel at
+width one. Interior layer diagonals and their absolute sums are fused into the
+elimination pass in depth order without per-row layer searches, while boundary and
+interface arithmetic keeps its original operation order. Mode-norm, volume-loss,
+and slowness integrals run across all batch lanes in one pass, omitting redundant
+unit-density divisions and lossless volume-loss work.
 
 The second superdiagonal is reconstructed from the pivot bits, with its last two
 entries kept zero. Every batch overwrites all scratch it reads. A lane needing more
 than the first back solve falls back to the original three-iteration scalar routine,
 allocating that lane's diagonal and factors only then. Lane stopping, failure,
 normalization and modal summation order are unchanged. Normal scratch uses
-`24 × lanes + 9` bytes per mesh row: 105 bytes for four lanes (formerly 204), or
-33 bytes for one lane (formerly 57), in four allocations rather than eleven for
-four lanes.
+`16 × lanes + 1` bytes per mesh row: 129 bytes for eight lanes, 65 bytes for four
+lanes (formerly 105), or 17 bytes for one lane (formerly 33), in two allocations
+rather than four.
 
 Scratch lives only for that mesh's ordered shape map, not in thread-local storage.
-The 64 MiB lane allowance covers all workers' lane scratch, each with both gather
-buffers and a scalar remainder alongside it (138 bytes per mesh row per lane
-worker), plus the shared off-diagonal once (`8 × (rows + 1)` bytes). Rare scalar
-inverse-iteration fallback allocations are additional to this scratch allowance.
-Workers claim it as they start, because a map in a solve window can gain workers
-later. Workers that would not fit, and tiny or elastic groups, reuse width-one
-scratch instead.
+The 64 MiB lane allowance covers all workers' lane scratch (129 bytes per mesh row
+for eight-lane workers or 65 bytes for four-lane workers, with no second scalar
+scratch needed for admitted lane workers), plus the shared off-diagonal once
+(`8 × (rows + 1)` bytes). Rare scalar inverse-iteration fallback allocations are
+additional to this scratch allowance. Workers claim it as they start, because a map
+in a solve window can gain workers later. Workers that would not fit, and tiny or
+elastic groups, reuse width-one scratch instead.
 Shapes still come only from the first refinement mesh.
 
 ### Modal refinement and FIELD

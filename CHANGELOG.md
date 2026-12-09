@@ -38,6 +38,29 @@ in the [interface contract](docs/development/interface-contract.md).
   and `surface-duct` 1.04–1.06, while 14-thread peak process RSS falls by
   18.5 MiB on `kr-munk-big` and 10.9 MiB on `surface-duct`. The 64 MiB lane
   allowance, results and diagnostics are bit-for-bit unchanged.
+- **Faster KRAKEN mode-shape kernels and eight-lane batches.** Back-substitution
+  now overwrites the `a` factor row with `phi` in place, cutting shape scratch to
+  two allocations (`16 × lanes + 1` bytes per mesh row: 129 for eight lanes, 65
+  for four, 17 for one) with no separate gather or scalar-tail scratch on
+  admitted workers. Fluid shape batches select eight lanes when more than four
+  modes per thread are present and all workers fit inside the 64 MiB lane
+  allowance, padding short trailing batches inside the worker's lane scratch;
+  interior layer factorization fuses diagonal norms without per-row layer
+  dispatch; and modal normalization, volume-loss, and slowness integrals run
+  across all lanes in one pass, skipping redundant unit-density divides and
+  lossless volume-loss work. Solver-only timings (indicative, default release
+  build): on an Apple M4 Pro (1–14 threads), `munk-lossless` runs 1.07–1.33
+  times faster, `sduct-trapped` 1.18–1.31, `surface-duct` 1.09–1.19,
+  `gulf-coupled` 1.08–1.15, `kr-munk-big` 1.09–1.11, and `gulf-adiabatic`
+  1.09–1.10; on an Intel Core i5-14600KF under WSL2 Ubuntu 24.04 (1–20 threads),
+  `munk-lossless` runs 1.20–1.38 times faster, `sduct-trapped` 1.09–1.35,
+  `surface-duct` 1.03–1.20, `gulf-coupled` 1.04–1.15, `kr-munk-big` 1.06–1.12,
+  and `gulf-adiabatic` 1.01–1.09; under native Windows 11
+  (`x86_64-pc-windows-gnu`) on the same machine (1–20 threads), `munk-lossless`
+  runs 1.13–1.38 times faster, `sduct-trapped` 1.10–1.36, `surface-duct`
+  1.06–1.17, `gulf-coupled` 1.05–1.13, `kr-munk-big` 1.09–1.11, and
+  `gulf-adiabatic` 1.07–1.10. Results, diagnostics, and the 64 MiB lane
+  allowance are bit-for-bit unchanged.
 - **Faster multi-threaded range-dependent KRAKEN FIELD.** Each range block now
   evaluates all receiver depths in one ordered parallel map and writes pressures
   directly into the result, instead of splitting depths into batches of
