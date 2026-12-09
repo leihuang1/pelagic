@@ -153,8 +153,8 @@ fn cartesian_matches_independent_reference_and_apply_record_is_bit_identical() {
         let c = 1500.0_f64;
         // Four-segment ray exercising every Cartesian recurrence path on the same uniform grid:
         // - Seg 1 (`[0,200]->[180,260]`, `q: 1.5M -> 1.2M`, `r = 30`): wide far-field
-        //   `q > 0` segment so BOTH Hat (~95 consecutive hits) and Gaussian (~300 hits)
-        //   cross the 64-step `PhaseRecurrence` re-anchor boundary on the production fast path.
+        //   `q > 0` segment so both Hat and Gaussian have enough consecutive hits to
+        //   cross the 64-step phase re-anchor boundary on the production fast path.
         // - Seg 2 (`[180,260]->[260,270]`, `q: 80k -> 120k`, `r = 220`): narrow `q > 0`
         //   segment (`sigma_raw ~ 3.3 m < diffraction_floor ~ 7.5 m`) driving production
         //   fast-path Gaussian near-field (`fast_near_field_hits >= 50`).
@@ -261,7 +261,8 @@ fn cartesian_matches_independent_reference_and_apply_record_is_bit_identical() {
         ]
     };
 
-    let depths: Vec<f64> = (0..=600).map(f64::from).collect();
+    // Half-metre spacing gives segment 2 an uninterrupted 66+ hit near-field run.
+    let depths: Vec<f64> = (0..=1200).map(|i| 0.5 * f64::from(i)).collect();
     let grid = detect_uniform_depth_grid(&depths);
     assert!(grid.is_some());
 
@@ -455,8 +456,10 @@ fn cartesian_matches_independent_reference_and_apply_record_is_bit_identical() {
                     if beam_family == BeamFamily::GeometricGaussianCartesian {
                         assert!(
                             telemetry.fast_far_field_hits >= 10
-                                && telemetry.fast_near_field_hits >= 10,
-                            "{beam_family:?}/{label}: expected both fast far-field and near-field hits, got {telemetry:?}"
+                                && telemetry.fast_near_field_hits >= 66
+                                && telemetry.gauss_recurrence_steps >= 64
+                                && telemetry.gauss_reanchors_after_interval >= 1,
+                            "{beam_family:?}/{label}: expected far hits and a periodic near-field Gaussian anchor, got {telemetry:?}"
                         );
                     }
                 }
@@ -503,6 +506,100 @@ fn cartesian_matches_independent_reference_and_apply_record_is_bit_identical() {
                     "certified-f32 recurrence vs independent reference mismatch at cell {cell} for {beam_family:?}/{label}: got={a:?} ref={e:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn gaussian_far_hits_keep_the_phase_only_tolerance_in_far_and_mixed_windows() {
+    use crate::model::RunKind;
+    use serde_json::json;
+
+    for (depth, mixed, amplitude) in [
+        (10_000_000.0, false, 1.0),
+        (262_144.0, true, 1.0),
+        (262_144.0, true, 1.0e-26),
+    ] {
+        let depths: Vec<_> = (0..=128).map(|i| depth + f64::from(i) / 32.0).collect();
+        let grid = detect_uniform_depth_grid(&depths).unwrap();
+        let bottom = depth + 10.0;
+        let doc = json!({"pelagic":2,"model":"bellhop","title":"Gaussian width crossing",
+            "frequency":1.0,"interpolation":"c_linear","surface":"vacuum","bottom":"rigid",
+            "media":[{"to":bottom,"ssp":[[0,1500],[bottom,1500]],"mesh":2}],
+            "source":{"depth":[depth]},"receivers":{"depth":depths,"range":[1.5]},
+            "bellhop":{"run":"coherent","beam":"geometric_gaussian_cartesian","angles":[0,57],
+            "step":5,"box":{"depth":bottom,"range":10}}});
+        let case = crate::json::load_case_document(&serde_json::to_vec(&doc).unwrap())
+            .unwrap()
+            .value;
+        // The 3-4-5 segment has constant phase. |sin| ~ 0.001 makes the imaginary
+        // f32 bin ~1e-10 * amplitude: wider than the far tolerance, narrower than
+        // the mixed window's ~1e-9 near tolerance. Passing the latter to far hits
+        // bails after two cells, before reaching the width crossing at depth + 2.
+        let p = RayState {
+            position_m: [0.0, depth],
+            tangent: [0.6 / 1500.0, 0.8 / 1500.0],
+            p: [1.0, 0.0],
+            q: [2000.0, 0.0],
+            speed_mps: 1500.0,
+            amplitude,
+            phase_radians: 0.001,
+            travel_time_s: Complex64::new(5.0, 0.0),
+            top_bounces: 0,
+            bottom_bounces: 0,
+        };
+        let states = [
+            p,
+            RayState {
+                position_m: [3.0, depth + 4.0],
+                q: [if mixed { 1000.0 } else { 2000.0 }, 0.0],
+                ..p
+            },
+        ];
+        let record = || {
+            let mut effects = Effects::new(RunKind::Coherent);
+            let mut recorder = Recorder::Record {
+                effects: &mut effects,
+                limit: usize::MAX,
+                full: false,
+            };
+            geo_cartesian(
+                &case,
+                &states,
+                0.0,
+                1.0,
+                true,
+                Some(grid),
+                None,
+                &mut recorder,
+            )
+            .unwrap();
+            let Effects::Field { values, .. } = effects else {
+                unreachable!()
+            };
+            values
+                .into_iter()
+                .map(|v| (v.re.to_bits(), v.im.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        reset_fast_path_telemetry();
+        let bits = record();
+        let t = read_fast_path_telemetry();
+        assert_eq!(bits.len(), depths.len());
+        assert_eq!(bits, with_forced_exact_cartesian(record));
+        if super::CERTIFIED_LIBM_TARGET {
+            if amplitude < 1.0 {
+                // Only the wider near tolerance passes the squared 1e-42 guard.
+                // Admitting this mixed window with it invalidates the far certificate.
+                assert_eq!(t.fast_plan_attempts, 1);
+                assert_eq!(t.fast_far_field_hits, 0, "{t:?}");
+                continue;
+            }
+            assert!(
+                t.certified_field_hits >= 50 && t.fast_far_field_hits >= 50,
+                "{t:?}"
+            );
+            assert_eq!(t.gauss_recurrence_steps > 0, mixed, "{t:?}");
         }
     }
 }

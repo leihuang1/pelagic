@@ -21,6 +21,22 @@ in the [interface contract](docs/development/interface-contract.md).
   times faster, `bh-tl-big` 1.43–1.48, `seamount` 1.33–1.38, `bh-arr-big`
   1.11–1.31, and `bottom-transition` 1.03–1.16. Results, diagnostics and native
   outputs are bit-for-bit unchanged across thread counts.
+- **Faster BELLHOP coherent Cartesian Gaussian fields via certified near-field
+  recurrence.** Coherent lossless Cartesian geometric-Gaussian beams on uniform
+  receiver depth grids now advance the near-field Gaussian envelope
+  `exp(-0.5 * r^2)` across consecutive depths with a second-order multiplicative
+  recurrence (re-anchored after at most 64 recurrence steps with lazy two-hit
+  startup and algebraically cancelled near-field scaling), gated by an interval-certified
+  `f32` rounding bound and the existing exact fallback and certified-target
+  guard. Solver-only timings (indicative, default release build): on an Apple M4
+  Pro (1–14 threads), `elastic-bottom` runs 1.32–1.35 times faster, `munk-tl`
+  1.22, `bh-tl-big` 1.19–1.22, and `seamount` 1.02–1.04; on an Intel Core
+  i5-14600KF under WSL2 Ubuntu 24.04 (`x86_64-unknown-linux-gnu`, 1–20 threads),
+  `elastic-bottom` runs 1.28–1.49 times faster, `munk-tl` 1.21–1.31, `bh-tl-big`
+  1.16–1.23, and `seamount` 1.02–1.06. Non-certified targets (such as
+  `x86_64-pc-windows-gnu`) stay on the exact fallback at parity. Results,
+  diagnostics, and native outputs are bit-for-bit unchanged across all 3,268
+  checked configurations.
 - **Leaner KRAKEN mode-shape scratch.** Shape workers now compute diagonals on
   the fly in depth order for both single- and multi-layer fluid, reconstruct the
   second superdiagonal from pivot bits, and allocate retry storage only when

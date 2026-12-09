@@ -202,6 +202,7 @@ fn fast_range_plan_guards_projection_overflow_cancellation_and_lossy() {
             dtheta_abs: 1.0e3,
             grid_phase_err: 0.0,
         },
+        gauss: None,
     };
     let ctx = RangeHitContext {
         state_index: 1,
@@ -298,4 +299,75 @@ fn certified_libm_target_matches_only_release_triples() {
             "expected non-release target {target} to use exact path"
         );
     }
+}
+
+#[test]
+fn gauss_recurrence_matches_direct_exp_across_zero_crossings_and_periodic_anchors() {
+    let grid = super::UniformDepthGrid {
+        dz: 1.0,
+        max_step_err: 0.0,
+    };
+    for (r0, dr, steps) in [
+        (-3.9_f64, 0.1_f64, 79_usize),
+        (3.8_f64, -0.08_f64, 96_usize),
+        (1.25_f64, 0.0_f64, 80_usize),
+        (-3.75_f64, 2.5_f64, 4_usize), // positive startup exponent: reciprocal branch
+    ] {
+        let floor = 0.25;
+        let normal_z = dr * floor / grid.dz;
+        let step = super::compute_gauss_step(grid, normal_z, floor, 1.0 / floor, 1.0, 1.0)
+            .expect("valid near-field gauss step");
+        let mut rec = super::GaussRecurrence::new(step);
+        for k in 0..steps {
+            #[allow(clippy::cast_precision_loss)]
+            let r = r0 + (k as f64) * dr;
+            let got = rec.next(r);
+            assert_eq!(rec.steps, k % 65, "offset {k}");
+            if k == 1 && dr > 2.0 {
+                assert_eq!(rec.m.to_bits(), (1.0 / (-6.25_f64).exp()).to_bits());
+            }
+            let exact = (-0.5 * r * r).exp();
+            let rel_err = (got - exact).abs() / exact;
+            assert!(
+                rel_err <= super::GAUSS_STEP_ERR,
+                "r0={r0} dr={dr} k={k}: rel_err={rel_err:.3e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gauss_recurrence_anchors_at_first_depth_after_a_gap() {
+    let grid = super::detect_uniform_depth_grid(&[0.0, 0.25, 0.5]).unwrap();
+    let step = super::compute_gauss_step(grid, 1.0, 1.0, 1.0, 1.0, 1.0).unwrap();
+    let mut rec = super::GaussRecurrence::new(step);
+    rec.next(0.0);
+    rec.next(0.25);
+    rec.skip(); // omit 0.5, 0.75 and 1.0
+    let r = 1.25_f64;
+    assert_eq!(rec.next(r).to_bits(), (-0.5 * r * r).exp().to_bits());
+    assert_eq!(rec.steps, 0);
+    // An invalid direct anchor cannot evaluate exp outside the certified domain.
+    rec.skip();
+    assert!(rec.next(4.1).is_nan());
+    assert!(rec.next(f64::NAN).is_nan());
+    assert_eq!(rec.steps, usize::MAX);
+}
+
+#[test]
+fn compute_gauss_step_rejects_degenerate_floor_large_step_and_grid_drift() {
+    let exact_grid = super::UniformDepthGrid {
+        dz: 1.0,
+        max_step_err: 0.0,
+    };
+    // Zero floor, an exp argument below -8, and extreme near_base must be rejected.
+    assert!(super::compute_gauss_step(exact_grid, 1.0, 0.0, 0.0, 1.0, 1.0).is_none());
+    assert!(super::compute_gauss_step(exact_grid, 2.9, 1.0, 1.0, 1.0, 1.0).is_none());
+    assert!(super::compute_gauss_step(exact_grid, 1.0, 1.0, 1.0, 1.0e45, 1.0).is_none());
+    // Grid drift pushing `grid_gauss_err > 1e-10` must disable the recurrence.
+    let drifted = super::UniformDepthGrid {
+        dz: 1.0,
+        max_step_err: 1.0e-12,
+    };
+    assert!(super::compute_gauss_step(drifted, 0.5, 1.0, 1.0, 1.0, 1.0).is_none());
 }
