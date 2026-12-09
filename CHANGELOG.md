@@ -54,6 +54,26 @@ in the [interface contract](docs/development/interface-contract.md).
   1.64–1.78 at 14. One-thread runs still write directly without starting
   workers, modal tables stay bounded, and results and diagnostics are
   bit-for-bit unchanged.
+- **Faster KRAKEN FIELD synthesis kernels and in-place range-independent writes.**
+  Adiabatic and coupled range-dependent FIELD now specialize real eigenfunctions
+  to reduce complex arithmetic, tile receiver depths to reuse range-group tables
+  in cache with reusable per-worker scratch, and
+  precompute coupled spreading roots per range block. Range-independent FIELD
+  now writes rows directly into the result array instead of collecting per-row
+  vectors, flattens range-lane phase tables, hoists depth-bracket lookups and
+  spreading roots, skips exponential calls when receiver offsets are zero, and
+  tiles depths for cache reuse. Solver-only timings (indicative, default build,
+  1–20 threads): on an Intel Core i5-14600KF under WSL2, `gulf-adiabatic` runs
+  1.16–1.35 times faster (1.35 at 1–2 threads), `kr-munk-big` 1.11–1.21 (peak
+  RSS down 13.9 MiB at 1 thread and 8.6 MiB at 20), `surface-duct` 1.04–1.11,
+  `elastic-sediment` 1.13 at 1 thread, and `gulf-coupled` 1.04–1.10; on native
+  Windows 11 (`x86_64-pc-windows-gnu`) on the same machine, `gulf-adiabatic` runs
+  1.10–1.25 times faster, `kr-munk-big` 1.11–1.23, `surface-duct` 1.08–1.17, `elastic-sediment`
+  1.06–1.12, and `gulf-coupled` 1.03–1.05; on an Apple M4 Pro, `gulf-adiabatic`
+  runs 1.18–1.31 times faster, `gulf-coupled` 1.03–1.09, `kr-munk-big`
+  1.05–1.07 (peak RSS down 15.6 MiB at 1 thread and 12.8 MiB at 14), and
+  `surface-duct` 1.04–1.07 (RSS down 3.6–3.8 MiB). Results and diagnostics are
+  bit-for-bit unchanged across all 3,268 checked configurations.
 
 ## 0.6.4 — 2026-11-20
 
