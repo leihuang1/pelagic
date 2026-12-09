@@ -7,6 +7,8 @@ in the [interface contract](docs/development/interface-contract.md).
 
 ## Unreleased
 
+## 0.6.5 — 2026-12-10
+
 - **Faster BELLHOP ray tracing, parallel replay and Cartesian coherent fields.**
   BELLHOP now keeps density evaluation off the hot SSP step path, specializes
   ray stepping by SSP kind, precomputes `N2Linear` tables, reuses per-thread
