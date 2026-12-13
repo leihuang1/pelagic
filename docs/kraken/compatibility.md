@@ -60,7 +60,7 @@ Cartesian product of every option:
 See [legacy syntax, precision and budgets](input.md) for the input contract.
 Fluid density gradients, interleaved/pure solids, rough elastic/table interfaces, unvalidated
 real elastic-top/finite-solid combinations, FIELD3D, BOUNCE generation, ray
-arrivals, HTTP and time-domain synthesis remain outside the accepted slice.
+arrivals and time-domain synthesis remain outside the accepted slice.
 Unsupported combinations are rejected, not silently approximated. Successful
 execution or staying under a budget is not an arbitrary-input parity certificate.
 
@@ -140,5 +140,6 @@ The implementation follows the existing BELLHOP boundaries: `crates/kraken`
 contains validated cases, legacy adapters, mode solving, and FIELD. The
 `pelagic kraken` command in `cli` uses the output adapters for native MOD/SHD,
 HDF5 or both; BELLHOP v3 and KRAKEN v1 schemas and result types remain independent.
-The JSON adapter reuses those validated cases and output paths; HTTP is not
-provided. No shared acoustics abstraction is introduced.
+The [HTTP adapter](../guide/http.md) accepts JSON, reuses the same validation
+and ordered modes + FIELD solve, and returns HDF5 or selected arrays as JSON.
+No shared acoustics abstraction is introduced.

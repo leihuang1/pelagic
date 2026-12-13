@@ -13,7 +13,7 @@ can switch later without changing results.
 | [Python](guide/python.md) | Scripts, notebooks, parameter sweeps | Solvers run inside Python; results are NumPy arrays |
 | [MATLAB/Octave](guide/matlab.md) | Existing MATLAB workflows | The toolbox calls a bundled `pelagic` program and returns structs |
 | [Command line](guide/cli.md) | Batch jobs, shell scripts, other languages | Writes result files to a directory |
-| [HTTP service](guide/http.md) | Running BELLHOP for other programs over a network | A separate server; BELLHOP only |
+| [HTTP service](guide/http.md) | Running either model over a network | A separate server accepts JSON and returns JSON or HDF5 |
 
 ## Get an example case
 

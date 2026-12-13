@@ -153,16 +153,19 @@ pelagic kraken run case.json --output results/case --format both
 `.trc`/`.brc`/`.irc`/`.sbp` files they use. It keeps the loss recipe and writes
 only what differs from the defaults and, for each profile, from the top level.
 The cases it builds are identical to the `.env` path. Every curated fixture is
-tested for this. The exception is a large range-dependent `.env`. JSON charges a
+tested for this. A large `.env` can hit the JSON limits below. JSON charges a
 loss value for every sound-speed row, even a lossless one, so the exported document
 can exceed the 5,000,000-value limit below and fail to load with KR0201 while the
-`.env` stays well within it. `export` does not reload what it writes, so it will not
+`.env` stays well within it. Long titles repeated across frequencies can also
+exceed the JSON title budget. `export` does not reload what it writes, so it will not
 warn you. The `.env` still runs from the CLI, but Python rejects it, because Python
 loads a `.env` through this document.
 
 ## Limits
 
-JSON input is at most 1 MiB. At most 1000 frequencies are allowed, and the
-expanded case data across all frequencies and profiles is bounded at
-5,000,000 values. HDF5 results record the input bytes and their SHA-256 under
-`/inputs/json`.
+JSON input is at most 1 MiB. At most 1000 frequencies are allowed. Expanded
+cases have two independent limits: 5,000,000 input values and 5,000,000 UTF-8
+bytes of titles. Count the top-level title and each profile's inherited or
+overridden title once per frequency, including repeats. Exceeding either budget
+returns `KR0201` before building the frequency cases. HDF5 results record the
+input bytes and their SHA-256 under `/inputs/json`.

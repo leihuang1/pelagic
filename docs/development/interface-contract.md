@@ -22,7 +22,7 @@ Anything in this table is public. A change to one needs an entry in the
 | CLI commands, flags, exit codes | [guide/cli.md](../guide/cli.md) | package version | `Cargo.toml` |
 | Python API: `pelagic` and its submodules, except names starting with `_` | [guide/python.md](../guide/python.md) | package version | `Cargo.toml` |
 | MATLAB API: `pelagic.*`, except `pelagic.internal.*` | [guide/matlab.md](../guide/matlab.md) | package version | `matlab/VERSION` |
-| HTTP API | [guide/http.md](../guide/http.md), `/openapi.json` | `/v1/` paths | `crates/server` |
+| HTTP API | [guide/http.md](../guide/http.md), `/openapi.json` | `/v2/` paths, focused JSON `schema_version: 2` | `crates/server/src/lib.rs` (`RESULT_VERSION`) |
 
 **Not public:**
 
@@ -78,7 +78,8 @@ A diagnostic is `{code, severity, field, message, source}`:
 
 The CLI's `--diagnostics json` writes one `{"diagnostics":[...]}` object per
 line on stderr. Python exposes the same records on exceptions and warnings, and
-MATLAB through `pelagic.diagnostics(err)`.
+MATLAB through `pelagic.diagnostics(err)`. HTTP uses the same records in
+`error.diagnostics` and `warnings`.
 
 ### Code allocation
 
@@ -119,7 +120,8 @@ change.
 
 ```text
              JSON v2 (one per model)          validation + solve in Rust
-Python  ── in-process (PyO3, pelagic._core) ─────────┐
+HTTP    ── pelagic-server: JSON in, JSON or HDF5 out ┐
+Python  ── in-process (PyO3, pelagic._core) ─────────┤
 MATLAB  ── pelagic CLI: JSON on stdin, NDJSON stderr, │──> bellhop / kraken crates
            HDF5 result read back ─────────────────────┘
 other   ── same CLI protocol
@@ -139,8 +141,16 @@ Rules that every adapter follows:
   (`pelagic.version()`). Adapters never download or update software.
 - **Threads change speed, never results.** Every adapter can set the solver
   thread count (CLI `--threads`/`PELAGIC_THREADS`, Python `threads=`, MATLAB
-  `'Threads'`, server `BELLHOP_SOLVER_THREADS`). It is not a case field and is
+  `'Threads'`, server `PELAGIC_SERVER_SOLVER_THREADS`). It is not a case field and is
   not recorded in provenance, because no product depends on it.
+
+### HTTP (`crates/server`)
+
+The [v2 routes](../guide/http.md#endpoints) accept self-contained cases only.
+The model path selects the schema and must agree with the case. `run` returns
+that model's HDF5 product with the request hash. Focused JSON is a projection,
+not a new solver or a complete provenance record. Frequency order, duplicates
+and singleton axes are part of the [wire contract](kraken-http.md#focused-json-v2).
 
 ### Python (`crates/python`, `python/pelagic`)
 

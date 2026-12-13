@@ -1,10 +1,12 @@
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::json;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenInterpolation)]
 pub enum Interpolation {
     N2Linear,
     CLinear,
@@ -14,23 +16,26 @@ pub enum Interpolation {
     AnalyticMunk,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenModeSolver)]
 pub enum ModeSolver {
     Kraken,
     Krakenc,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenSourceGeometry)]
 pub enum SourceGeometry {
     Line,
     Point,
     ScaledCylindrical,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenModeAddition)]
 pub enum ModeAddition {
     Coherent,
     Incoherent,
@@ -225,8 +230,9 @@ pub struct CaseDefinition {
     pub receiver_offsets_m: Vec<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenFieldPropagation)]
 pub enum FieldPropagation {
     RangeIndependent,
     Adiabatic,

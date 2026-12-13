@@ -95,7 +95,7 @@ These are tested in MATLAB. In Octave they need graphics for the plots.
 | [`cli/read_hdf5.py`](cli/read_hdf5.py) | Reading the HDF5 results with h5py |
 | [`cli/slurm-sweep.sh`](cli/slurm-sweep.sh) | A sweep as a Slurm job array: `run-many` with `--shard` and `--resume` |
 | [`cli/sweep-status.py`](cli/sweep-status.py) | Done, failed, unclear and missing cases from all of a sweep's status files |
-| [`http/client.py`](http/client.py) | Validate, `/v1/field`, `/v1/arrivals` and `/v1/run` from Python |
+| [`http/client.py`](http/client.py) | All eight HTTP v2 endpoints: validate both models, read fields, arrivals and modes, download HDF5 |
 
 ## Cases
 

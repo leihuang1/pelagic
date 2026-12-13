@@ -17,7 +17,7 @@ fixes and code are all welcome.
 | `crates/native-output` | Toolbox-format writers, the KRAKEN frequency-block stream and safe result-directory publication (no HDF5) |
 | `crates/output` | HDF5 writers |
 | `crates/cli` | The `pelagic` program |
-| `crates/server` | The BELLHOP-only `pelagic-server` HTTP service |
+| `crates/server` | The `pelagic-server` HTTP v2 service for both models |
 | `crates/python`, `python/pelagic` | Python extension (Rust) and package (Python) |
 | `matlab/` | MATLAB/Octave toolbox and its tests |
 | `examples/` | User-facing cases and scripts, all run in CI ([catalogue](examples/README.md)) |

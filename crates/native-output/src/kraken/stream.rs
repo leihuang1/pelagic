@@ -47,6 +47,7 @@ pub enum RunError {
         frequency_hz: f64,
         report: DiagnosticReport,
     },
+    Limit(String),
     Output(String),
 }
 
@@ -64,7 +65,9 @@ impl fmt::Display for RunError {
                     "frequency[{frequency_index}] ({frequency_hz} Hz): {report}"
                 )
             }
-            Self::Output(message) => write!(formatter, "error[KR0402]: {message}"),
+            Self::Limit(message) | Self::Output(message) => {
+                write!(formatter, "error[KR0402]: {message}")
+            }
         }
     }
 }
@@ -87,14 +90,14 @@ pub trait BlockWriter {
         index: usize,
         case: &FieldCase,
         result: &ProfileSimulationResult,
-    ) -> Result<(), String>;
+    ) -> Result<(), RunError>;
 
     /// Check the format again once the block's directory quota has passed. HDF5 needs this second
     /// step: closing the block's group leaves metadata that only a later flush writes, so folding it
     /// into `write_block` would move that growth ahead of the native and directory quotas.
     /// # Errors
     /// Returns the format's quota or I/O error.
-    fn check_block(&mut self) -> Result<(), String>;
+    fn check_block(&mut self) -> Result<(), RunError>;
 
     /// Refresh the physical sizes of this writer's files, without flushing or enforcing a limit.
     /// # Errors
@@ -108,11 +111,11 @@ impl BlockWriter for () {
         _: usize,
         _: &FieldCase,
         _: &ProfileSimulationResult,
-    ) -> Result<(), String> {
+    ) -> Result<(), RunError> {
         Ok(())
     }
 
-    fn check_block(&mut self) -> Result<(), String> {
+    fn check_block(&mut self) -> Result<(), RunError> {
         Ok(())
     }
 
@@ -129,6 +132,38 @@ pub fn block_name(stem: &str, index: usize, count: usize) -> String {
     } else {
         format!("{stem}.f{index:04}")
     }
+}
+
+/// Visit solved blocks in input order, retaining cross-frequency state without collecting results.
+/// # Errors
+/// Stops on the first solver or writer error.
+pub fn for_each_block(
+    cases: &[FieldCase],
+    mut write: impl FnMut(usize, &FieldCase, &ProfileSimulationResult) -> Result<(), RunError>,
+) -> Result<RunSummary, RunError> {
+    let mut summary = RunSummary {
+        frequency_count: cases.len(),
+        ..RunSummary::default()
+    };
+    for (index, (case, result)) in cases
+        .iter()
+        .zip(kraken::solve_frequencies(cases))
+        .enumerate()
+    {
+        let result = result.map_err(|report| RunError::Simulation {
+            frequency_index: index,
+            frequency_hz: case.profiles()[0].frequency_hz,
+            report,
+        })?;
+        write(index, case, &result)?;
+        summary.mode_count += result
+            .modes
+            .iter()
+            .map(|m| m.modes.len() as u64)
+            .sum::<u64>();
+        summary.pressure_count += result.field.pressure.len() as u64;
+    }
+    Ok(summary)
 }
 
 /// Solve `cases` through one iterator, which carries the cross-frequency seeds and stops at the
@@ -148,7 +183,7 @@ pub fn block_name(stem: &str, index: usize, count: usize) -> String {
 ///
 /// # Errors
 /// Returns the first solver failure as [`RunError::Simulation`], and a `writer`, native,
-/// report or quota failure as [`RunError::Output`]. Earlier blocks stay in `root`.
+/// report or quota failure as [`RunError::Output`] or [`RunError::Limit`]. Earlier blocks stay in `root`.
 #[allow(clippy::unnecessary_debug_formatting)] // Quote input paths so embedded newlines cannot spoof report fields.
 pub fn run(
     cases: &[FieldCase],
@@ -175,28 +210,15 @@ pub fn run(
         .map_err(|e| e.to_string())?;
     }
     let mut quota = Quota::new(root, maximum)?;
-    let mut summary = RunSummary {
-        frequency_count: cases.len(),
-        ..RunSummary::default()
-    };
     let mut native = format
         .legacy()
         .then(|| super::Writer::new(root, stem, cases));
-    for (index, (case, result)) in cases
-        .iter()
-        .zip(kraken::solve_frequencies(cases))
-        .enumerate()
-    {
-        let result = result.map_err(|report| RunError::Simulation {
-            frequency_index: index,
-            frequency_hz: case.profiles()[0].frequency_hz,
-            report,
-        })?;
-        writer.write_block(index, case, &result)?;
+    let summary = for_each_block(cases, |index, case, result| {
+        writer.write_block(index, case, result)?;
         writer.refresh_quota(&mut quota)?;
         quota.account(&report_path, report.get_ref().written)?;
         let name = if let Some(native) = &mut native {
-            native.write_block(index, &result, &mut quota)?;
+            native.write_block(index, result, &mut quota)?;
             native.block_name(index)
         } else {
             block_name(stem, index, cases.len())
@@ -208,14 +230,8 @@ pub fn run(
         report.flush().map_err(|e| e.to_string())?;
         quota.account(&report_path, report.get_ref().written)?;
         quota.remaining()?;
-        summary.mode_count += result
-            .modes
-            .iter()
-            .map(|m| m.modes.len() as u64)
-            .sum::<u64>();
-        summary.pressure_count += result.field.pressure.len() as u64;
-        writer.check_block()?;
-    }
+        writer.check_block()
+    })?;
     // Every block flushed already; this flush writes only when there were none, and reports its error.
     report.flush().map_err(|e| e.to_string())?;
     Ok(summary)

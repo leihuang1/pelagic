@@ -6,7 +6,9 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use utoipa::ToSchema;
 use utoipa::openapi::RefOr;
-use utoipa::openapi::schema::{ArrayBuilder, ObjectBuilder, OneOfBuilder, Schema, Type};
+use utoipa::openapi::schema::{
+    AdditionalProperties, ArrayBuilder, ObjectBuilder, OneOfBuilder, Schema, Type,
+};
 
 /// Most values one generated grid may hold.
 pub const MAX_GRID_COUNT: usize = 1_000_000;
@@ -47,9 +49,16 @@ impl utoipa::PartialSchema for Grid {
             .item(ArrayBuilder::new().items(number()))
             .item(
                 ObjectBuilder::new()
+                    .additional_properties(Some(AdditionalProperties::FreeForm(false)))
                     .property("from", number())
                     .property("to", number())
-                    .property("count", ObjectBuilder::new().schema_type(Type::Integer))
+                    .property(
+                        "count",
+                        ObjectBuilder::new()
+                            .schema_type(Type::Integer)
+                            .minimum(Some(1))
+                            .maximum(Some(MAX_GRID_COUNT)),
+                    )
                     .property("unit", GridUnit::schema())
                     .required("from")
                     .required("to"),
@@ -58,7 +67,11 @@ impl utoipa::PartialSchema for Grid {
     }
 }
 
-impl ToSchema for Grid {}
+impl ToSchema for Grid {
+    fn name() -> std::borrow::Cow<'static, str> {
+        "BellhopGrid".into()
+    }
+}
 
 impl GridUnit {
     fn scale(self) -> f64 {

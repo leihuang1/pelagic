@@ -12,6 +12,11 @@ use std::path::Path;
 use num_complex::Complex64;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use utoipa::openapi::RefOr;
+use utoipa::openapi::schema::{
+    ArrayBuilder, ObjectBuilder, OneOfBuilder, Ref, Schema, SchemaType, Type,
+};
+use utoipa::{PartialSchema, ToSchema};
 
 use super::material::{self, Elastic, FiniteMedium, Fluid, Materials, RowFault, Stack};
 use crate::attenuation::VolumeLoss;
@@ -28,14 +33,52 @@ pub use grid::{Grid, GridUnit};
 /// The schema version, the document's `"pelagic"` field.
 pub const SCHEMA_VERSION: u32 = 2;
 
+// Titles are copied per profile and frequency, independently of the numeric value budget.
+const MAX_SEQUENCE_TITLE_BYTES: usize = 5_000_000;
+
 /// Defaults for sound-speed row columns 3–6: shear speed, density, P and S loss.
 const ROW_DEFAULTS: [f64; 6] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
+fn name_or_object_schema(names: &[&str], object: &str) -> RefOr<Schema> {
+    OneOfBuilder::new()
+        .item(
+            ObjectBuilder::new()
+                .schema_type(Type::String)
+                .enum_values(Some(names.iter().copied())),
+        )
+        .item(Ref::from_schema_name(object))
+        .into()
+}
+
+// utoipa derives `[f64; N]` as an unbounded array even inside a table.
+fn table_schema<const N: usize>() -> ArrayBuilder {
+    ArrayBuilder::new().items(
+        ArrayBuilder::new()
+            .items(f64::schema())
+            .min_items(Some(N))
+            .max_items(Some(N)),
+    )
+}
+
+fn pattern_schema() -> ArrayBuilder {
+    table_schema::<2>().schema_type(SchemaType::from_iter([Type::Array, Type::Null]))
+}
+
+fn boundary_schema() -> RefOr<Schema> {
+    name_or_object_schema(&["vacuum", "rigid"], &BoundaryDocument::name())
+}
+
+fn volume_schema() -> RefOr<Schema> {
+    name_or_object_schema(&["none", "thorp"], &VolumeAttenuation::name())
+}
+
 /// A complete KRAKEN/KRAKENC and FIELD case.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenCaseDocument)]
 pub struct CaseDocument {
     /// The schema version, 2.
+    #[schema(minimum = 2, maximum = 2, example = 2)]
     pub pelagic: u32,
     pub model: Model,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -52,11 +95,13 @@ pub struct CaseDocument {
         serialize_with = "boundary_shorthand",
         deserialize_with = "name_or_object"
     )]
+    #[schema(schema_with = boundary_schema)]
     pub surface: BoundaryDocument,
     #[serde(
         serialize_with = "boundary_shorthand",
         deserialize_with = "name_or_object"
     )]
+    #[schema(schema_with = boundary_schema)]
     pub bottom: BoundaryDocument,
     pub source: Source,
     pub receivers: Receivers,
@@ -67,14 +112,16 @@ pub struct CaseDocument {
     pub profiles: Vec<Profile>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenModel)]
 pub enum Model {
     Kraken,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenAttenuation)]
 pub struct Attenuation {
     /// Unit of every `ap`/`as` value; default `db_per_wavelength`.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -85,14 +132,16 @@ pub struct Attenuation {
         serialize_with = "volume_shorthand",
         deserialize_with = "name_or_object"
     )]
+    #[schema(schema_with = volume_schema)]
     pub volume: VolumeAttenuation,
     /// Reference frequency of `db_per_meter_power_law`, Hz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_frequency: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenAttenuationUnit)]
 pub enum AttenuationUnit {
     NepersPerMeter,
     DbPerMeterKhz,
@@ -131,8 +180,9 @@ impl AttenuationUnit {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[schema(as = KrakenVolumeAttenuation)]
 pub enum VolumeAttenuation {
     #[default]
     None,
@@ -148,13 +198,15 @@ pub enum VolumeAttenuation {
     },
     Biological {
         /// Rows of `[top, bottom, resonance frequency, Q, a0]`.
+        #[schema(schema_with = table_schema::<5>)]
         layers: Vec<[f64; 5]>,
     },
 }
 
 /// One finite medium: the depth of its lower interface and its profile.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenMedium)]
 pub struct Medium {
     /// Depth of the lower interface, m.
     pub to: f64,
@@ -172,12 +224,14 @@ pub struct Medium {
     pub roughness: f64,
     /// `[beta, transition frequency]` for `db_per_meter_power_law`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_items = 2, max_items = 2)]
     pub power_law: Option<[f64; 2]>,
 }
 
 /// A surface or bottom. `"vacuum"` and `"rigid"` may be written as names.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[schema(as = KrakenBoundaryDocument)]
 pub enum BoundaryDocument {
     Vacuum {
         #[serde(default, skip_serializing_if = "is_zero")]
@@ -202,6 +256,7 @@ pub enum BoundaryDocument {
         as_: f64,
         /// Bottom `[beta, transition frequency]` for `db_per_meter_power_law`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schema(min_items = 2, max_items = 2)]
         power_law: Option<[f64; 2]>,
     },
     /// KRAKENC reflection-coefficient table (`.trc` / `.brc`).
@@ -209,6 +264,7 @@ pub enum BoundaryDocument {
         #[serde(default, skip_serializing_if = "is_zero")]
         roughness: f64,
         /// Rows of `[angle (deg), magnitude, phase (deg)]`.
+        #[schema(schema_with = table_schema::<3>)]
         table: Vec<[f64; 3]>,
     },
     /// KRAKENC precalculated impedance table (`.irc`), bottom only.
@@ -217,6 +273,7 @@ pub enum BoundaryDocument {
         roughness: f64,
         frequency: f64,
         /// Rows of `[k², Re f, Im f, Re g, Im g, power]`.
+        #[schema(schema_with = table_schema::<6>)]
         table: Vec<[f64; 6]>,
     },
 }
@@ -233,8 +290,9 @@ impl BoundaryDocument {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenSource)]
 pub struct Source {
     /// Depths, m, stored in single precision like the Toolbox.
     pub depth: Grid,
@@ -242,11 +300,13 @@ pub struct Source {
     pub geometry: SourceGeometry,
     /// Rows of `[angle (deg), level (dB)]` (the `.sbp` file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = pattern_schema)]
     pub pattern: Option<Vec<[f64; 2]>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenReceivers)]
 pub struct Receivers {
     /// Depths, m, stored in single precision like the Toolbox.
     pub depth: Grid,
@@ -257,11 +317,13 @@ pub struct Receivers {
 }
 
 /// Mode-solver and FIELD options.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenOptions)]
 pub struct Options {
     pub solver: ModeSolver,
     /// `[low, high]` phase-speed window, m/s.
+    #[schema(min_items = 2, max_items = 2)]
     pub phase_speed: [f64; 2],
     /// Largest range of interest, m.
     pub max_range: f64,
@@ -281,16 +343,18 @@ pub struct Options {
     pub propagation: Option<Propagation>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenPropagation)]
 pub enum Propagation {
     Adiabatic,
     Coupled,
 }
 
 /// An environment at `range`; each key given replaces the top-level one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenProfile)]
 pub struct Profile {
     /// m.
     pub range: f64,
@@ -308,6 +372,7 @@ pub struct Profile {
         serialize_with = "optional_boundary_shorthand",
         deserialize_with = "optional_name_or_object"
     )]
+    #[schema(schema_with = boundary_schema)]
     pub surface: Option<BoundaryDocument>,
     #[serde(
         default,
@@ -315,16 +380,19 @@ pub struct Profile {
         serialize_with = "optional_boundary_shorthand",
         deserialize_with = "optional_name_or_object"
     )]
+    #[schema(schema_with = boundary_schema)]
     pub bottom: Option<BoundaryDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kraken: Option<ProfileOptions>,
 }
 
 /// Mode-solver options that may change between profiles.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KrakenProfileOptions)]
 pub struct ProfileOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_items = 2, max_items = 2)]
     pub phase_speed: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_range: Option<f64>,
@@ -567,7 +635,18 @@ impl CaseDocument {
             .collect();
         let mut templates = Vec::with_capacity(environments.len());
         let mut total = 0_usize;
+        let mut title_bytes = 0_usize;
         for environment in &environments {
+            title_bytes = title_bytes
+                .saturating_add(environment.title.len().saturating_mul(frequencies.len()));
+            if title_bytes > MAX_SEQUENCE_TITLE_BYTES {
+                return Err(error(
+                    path,
+                    "KR0201",
+                    "profile/frequency titles exceed the cumulative title byte limit",
+                    &environment.path("title"),
+                ));
+            }
             let mut problems = Problems {
                 path,
                 report: DiagnosticReport::default(),

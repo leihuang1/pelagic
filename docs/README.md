@@ -12,7 +12,7 @@ New to Pelagic? Start with [Getting started](getting-started.md).
 | Use it from MATLAB or Octave | [MATLAB/Octave guide](guide/matlab.md) |
 | Run it from the command line or a script | [Command-line guide](guide/cli.md) |
 | Run a sweep on a cluster (Slurm, PBS) | [Sweeps on a cluster](guide/cluster.md) |
-| Serve BELLHOP over HTTP | [HTTP service](guide/http.md) |
+| Serve BELLHOP and KRAKEN/KRAKENC over HTTP | [HTTP service](guide/http.md) |
 | Fix an error, or look up a code | [Troubleshooting](guide/troubleshooting.md) |
 
 ## Model reference
@@ -48,6 +48,7 @@ where each kind of document lives.
 | Topic | Page |
 | --- | --- |
 | Crates and how they depend on each other | [Architecture](development/architecture.md) |
+| HTTP v2 for BELLHOP and KRAKEN | [API design and migration](development/kraken-http.md) |
 | What is public, version rules, diagnostic codes | [Interface contract](development/interface-contract.md) |
 | Daily checks, CI, adapter tests | [Testing](development/testing.md) |
 | Cutting a release | [Releasing](development/releasing.md) |

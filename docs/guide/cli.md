@@ -322,5 +322,5 @@ and [`read_hdf5.py`](../../examples/cli/read_hdf5.py).
 
 ## HTTP service
 
-The separate `pelagic-server` program serves BELLHOP over HTTP. See the
+The separate `pelagic-server` program serves BELLHOP and KRAKEN/KRAKENC. See the
 [HTTP guide](http.md).
