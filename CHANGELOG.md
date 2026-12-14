@@ -7,6 +7,8 @@ in the [interface contract](docs/development/interface-contract.md).
 
 ## Unreleased
 
+## 0.7.0 — 2026-12-14
+
 - `pelagic-server` now serves BELLHOP and KRAKEN/KRAKENC together. Both
   support validation, complete HDF5 downloads and JSON pressure fields.
   BELLHOP also returns arrivals and KRAKEN returns per-profile modes. Timeouts
@@ -14,7 +16,7 @@ in the [interface contract](docs/development/interface-contract.md).
 
 **Compatibility**
 
-- **Breaking (next minor release):** [HTTP v2](docs/guide/http.md#migration-from-v1)
+- **Breaking:** [HTTP v2](docs/guide/http.md#migration-from-v1)
   replaces `/v1/<operation>` with `/v2/bellhop/<operation>` and adds
   `/v2/kraken/{validate,run,field,modes}`. Focused JSON v2 groups results in
   `frequencies`, with separate pressure axes and arrays. Diagnostics use
