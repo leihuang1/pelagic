@@ -1,17 +1,11 @@
-"""Call the BELLHOP HTTP service from Python, using only the standard library.
+"""Exercise all eight HTTP v2 endpoints with the Python standard library.
 
-Start the server first, from a checkout:
-
-    cargo run --release -p server               # listens on http://localhost:8080
-
-then:
-
+Start `cargo run --release -p server`, then run:
     python examples/http/client.py [http://localhost:8080]
 
-It validates a case, fetches a focused JSON pressure field and an arrival list,
-and downloads the complete HDF5 result to results/http-munk-tl.h5. Set
-BELLHOP_AUTH_TOKEN if the server requires a token. See docs/guide/http.md.
+Set PELAGIC_SERVER_AUTH_TOKEN if required. See docs/guide/http.md.
 """
+
 import json
 import os
 import sys
@@ -20,40 +14,51 @@ import urllib.request
 from pathlib import Path
 
 CASES = Path(__file__).resolve().parent.parent / "cases"
-SERVER = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8080"
+SERVER = sys.argv[1].rstrip("/") if len(sys.argv) > 1 else "http://localhost:8080"
 
 
-def post(path, case):
+def post(case, operation):
+    model = json.loads(case)["model"]
+    path = f"/v2/{model}/{operation}"
     headers = {"Content-Type": "application/json"}
-    if os.environ.get("BELLHOP_AUTH_TOKEN"):
-        headers["Authorization"] = f"Bearer {os.environ['BELLHOP_AUTH_TOKEN']}"
-    request = urllib.request.Request(SERVER + path, data=json.dumps(case).encode(), headers=headers)
+    token = os.environ.get("PELAGIC_SERVER_AUTH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(SERVER + path, data=case, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            return response.read()
-    except urllib.error.HTTPError as error:  # errors carry the usual diagnostics
+        with urllib.request.urlopen(request, timeout=130) as response:
+            return response.read() if operation == "run" else json.load(response)
+    except urllib.error.HTTPError as error:
         sys.exit(f"{path}: HTTP {error.code}: {error.read().decode()}")
 
 
-case = json.loads((CASES / "bellhop/munk-tl/munk-tl.json").read_text(encoding="utf-8"))
-
-print("validate:", json.loads(post("/v1/validate", case)))
-
-# A small field as JSON: a few receivers at 1000 m depth.
-small = dict(case, receivers=dict(case["receivers"], depth=1000.0, range=[10e3, 25e3, 50e3, 100e3]))
-field = json.loads(post("/v1/field", small))
-for receiver in field["sources"][0]["receivers"]:
-    pressure = complex(receiver["pressure"]["real"], receiver["pressure"]["imaginary"])
-    print(f"  {receiver['range_m'] / 1e3:5.0f} km: |p| = {abs(pressure):.3e}")
-
-# Arrivals for one receiver.
-arrivals_case = json.loads((CASES / "bellhop/munk-arrivals/munk-arrivals.json").read_text(encoding="utf-8"))
-receiver = json.loads(post("/v1/arrivals", arrivals_case))["sources"][0]["receivers"][0]
-first = min(receiver["arrivals"], key=lambda arrival: arrival["travel_time_s"])
-print(f"{len(receiver['arrivals'])} arrivals at {receiver['range_m'] / 1e3:g} km; "
-      f"first after {first['travel_time_s']:.3f} s")
-
-# The complete result as HDF5 (read it with examples/cli/read_hdf5.py or h5py).
+bellhop = (CASES / "bellhop/field-g/field-g.json").read_bytes()
+kraken = (CASES / "kraken/pekeris/pekeris.json").read_bytes()
 Path("results").mkdir(exist_ok=True)
-Path("results/http-munk-tl.h5").write_bytes(post("/v1/run", case))
-print("wrote results/http-munk-tl.h5")
+for case in (bellhop, kraken):
+    print("validate:", post(case, "validate"))
+    result = post(case, "field")
+    for block in result["frequencies"]:
+        field = block["field"]
+        # Both examples use a rectilinear grid. First source, first depth, last range.
+        pressure = complex(field["pressure_real"][0][0][-1], field["pressure_imaginary"][0][0][-1])
+        print(f"{result['model']} {block['frequency_hz']:g} Hz, {field['receiver_range_m'][-1]:g} m: "
+              f"|p| = {abs(pressure):.3e}")
+    # These two downloads are small. For large cases stream the response to disk.
+    output = Path("results") / f"http-{result['model']}.h5"
+    output.write_bytes(post(case, "run"))
+    print("wrote", output)
+
+arrivals_case = json.loads(bellhop)
+arrivals_case["bellhop"]["run"] = "arrivals"
+arrivals = post(json.dumps(arrivals_case).encode(), "arrivals")["frequencies"][0]
+for receiver in arrivals["sources"][0]["receivers"]:
+    if receiver["arrivals"]:
+        first = min(a["travel_time_s"] for a in receiver["arrivals"])
+        print(f"First arrival at {receiver['range_m']:g} m after {first:.3f} s")
+        break
+
+for block in post(kraken, "modes")["frequencies"]:
+    for profile in block["profiles"]:
+        speeds = profile["modes"]["phase_speed_mps"]
+        print(f"{block['frequency_hz']:g} Hz, profile at {profile['range_m']:g} m: {len(speeds)} modes")

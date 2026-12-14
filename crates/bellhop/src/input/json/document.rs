@@ -12,9 +12,11 @@ use std::path::Path;
 use num_complex::Complex64;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use utoipa::ToSchema;
 use utoipa::openapi::RefOr;
-use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Ref, Schema, Type};
+use utoipa::openapi::schema::{
+    ArrayBuilder, ObjectBuilder, OneOfBuilder, Ref, Schema, SchemaType, Type,
+};
+use utoipa::{PartialSchema, ToSchema};
 
 use super::grid::{Grid, same_bits};
 use super::{DocumentError, error};
@@ -37,6 +39,7 @@ const ROW_DEFAULTS: [f64; 6] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// A complete BELLHOP case.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = BellhopCaseDocument)]
 pub struct CaseDocument {
     /// The schema version, 2.
     #[schema(minimum = 2, maximum = 2, example = 2)]
@@ -70,12 +73,14 @@ pub struct CaseDocument {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = BellhopModel)]
 pub enum Model {
     Bellhop,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = BellhopInterpolation)]
 pub enum Interpolation {
     N2Linear,
     CLinear,
@@ -87,6 +92,7 @@ pub enum Interpolation {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = BellhopAttenuation)]
 pub struct Attenuation {
     /// Unit of every `ap`/`as` value; default `db_per_wavelength`.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -136,6 +142,7 @@ pub enum VolumeAttenuationDocument {
     },
     Biological {
         /// Rows of `[top, bottom, resonance frequency, Q, a0]`.
+        #[schema(schema_with = table_schema::<5>)]
         layers: Vec<[f64; 5]>,
     },
 }
@@ -143,6 +150,7 @@ pub enum VolumeAttenuationDocument {
 /// One medium: the depth of its lower interface and its profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = BellhopMedium)]
 pub struct Medium {
     /// Depth of the medium's lower interface, m.
     pub to: f64,
@@ -171,6 +179,7 @@ pub struct RangeDependentDocument {
 /// A surface or bottom. `"vacuum"` and `"rigid"` may be written as names.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[schema(as = BellhopBoundaryDocument)]
 pub enum BoundaryDocument {
     Vacuum {
         #[serde(default, skip_serializing_if = "is_zero32")]
@@ -219,6 +228,7 @@ pub enum BoundaryDocument {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shape: Option<ShapeDocument>,
         /// Rows of `[angle (deg), magnitude, phase (deg)]`.
+        #[schema(schema_with = table_schema::<3>)]
         table: Vec<[f64; 3]>,
     },
     /// A precalculated internal reflection table (`.irc`), bottom only.
@@ -231,6 +241,7 @@ pub enum BoundaryDocument {
         title: String,
         frequency: f64,
         /// Rows of `[k², Re f, Im f, Re g, Im g, power]`.
+        #[schema(schema_with = table_schema::<6>)]
         table: Vec<[f64; 6]>,
     },
 }
@@ -256,12 +267,14 @@ pub enum ShapeInterpolation {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = BellhopSource)]
 pub struct Source {
     pub depth: Grid,
     #[serde(default, skip_serializing_if = "is_default")]
     pub geometry: SourceGeometryDocument,
     /// Rows of `[angle (deg), level (dB)]` (the `.sbp` file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = pattern_schema)]
     pub pattern: Option<Vec<[f64; 2]>>,
 }
 
@@ -275,6 +288,7 @@ pub enum SourceGeometryDocument {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = BellhopReceivers)]
 pub struct Receivers {
     pub depth: Grid,
     pub range: Grid,
@@ -294,6 +308,7 @@ pub enum ReceiverGridDocument {
 /// Run and beam-tracing options.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = BellhopOptions)]
 pub struct Options {
     pub run: RunKindDocument,
     /// Required for every run except `rays`.
@@ -1261,9 +1276,23 @@ fn one() -> f64 {
     1.0
 }
 
+// utoipa derives `[f64; N]` as an unbounded array even inside a table.
+fn table_schema<const N: usize>() -> ArrayBuilder {
+    ArrayBuilder::new().items(
+        ArrayBuilder::new()
+            .items(f64::schema())
+            .min_items(Some(N))
+            .max_items(Some(N)),
+    )
+}
+
+fn pattern_schema() -> ArrayBuilder {
+    table_schema::<2>().schema_type(SchemaType::from_iter([Type::Array, Type::Null]))
+}
+
 /// A boundary: `"vacuum"`, `"rigid"`, or a tagged object.
 fn boundary_schema() -> RefOr<Schema> {
-    name_or_object_schema(&["vacuum", "rigid"], "BoundaryDocument")
+    name_or_object_schema(&["vacuum", "rigid"], &BoundaryDocument::name())
 }
 
 /// Volume attenuation: `"none"`, `"thorp"`, or a tagged object.

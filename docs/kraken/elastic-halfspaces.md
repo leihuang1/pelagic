@@ -125,5 +125,5 @@ neither grants a waiver for elastic failures.
 
 Depth-varying finite caps are covered by the separate [finite-layer checkpoint](finite-elastic-layers.md).
 Interleaved solids, real elastic-top/finite-solid combinations and an elastic
-multi-profile matrix remain later work. BOUNCE generation, HTTP, elastic
+multi-profile matrix remain later work. BOUNCE generation, elastic
 displacement and time-domain synthesis are not added.

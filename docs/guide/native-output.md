@@ -5,7 +5,7 @@ existing BELLHOP v3 or KRAKEN v1 schema; `--format both` writes both from **one
 solve**, not a second numerical run. All formats use `--output DIRECTORY`,
 defaulting to the input's file stem in the current directory. Missing parents
 are created. The old single-file CLI path and `--overwrite` flag are gone.
-The BELLHOP-only [HTTP adapter](http.md) and its response formats are unchanged.
+The [HTTP service](http.md) returns JSON or a single HDF5 file, not a result directory.
 
 ```sh
 pelagic bellhop run examples/cases/bellhop/field-g/field-g.json --output results/field --format both

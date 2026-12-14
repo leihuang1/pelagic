@@ -4,7 +4,7 @@ KRAKEN/KRAKENC use a [separate schema v1](kraken-hdf5.md); this
 BELLHOP v3 contract is unchanged.
 
 Schema version 3 is written by `pelagic bellhop run --format hdf5|both` and
-`POST /v1/run` through the shared `output` crate. CLI products now use
+`POST /v2/bellhop/run` through the shared `output` crate. CLI products now use
 [result-directory publication](native-output.md), with one `CASE.h5` when
 selected. The CLI defaults to native files; the HTTP protocol does not.
 No KRAKEN byte quota is imposed on BELLHOP.

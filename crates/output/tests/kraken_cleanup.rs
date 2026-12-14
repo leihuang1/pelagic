@@ -38,7 +38,7 @@ fn field_payload_admission_precedes_solving_and_publication_for_every_source_kin
                 format!("FIELD payload exceeds {maximum} bytes")
             };
             assert!(
-                matches!(result, Err(RunError::Output(ref message)) if *message == expected),
+                matches!(result, Err(RunError::Limit(ref message)) if *message == expected),
                 "{result:?}"
             );
             assert_eq!(fs::read(&output).unwrap(), b"previous complete result");
@@ -125,7 +125,7 @@ fn failed_runs_release_scratch_before_retry_in_the_same_process() {
                 ));
             } else {
                 assert!(
-                    matches!(error, RunError::Output(ref message) if message.contains("HDF5 file exceeds"))
+                    matches!(error, RunError::Limit(ref message) if message.contains("HDF5 file exceeds"))
                 );
             }
             assert_eq!(snapshot(&output), previous, "failed run changed its output");

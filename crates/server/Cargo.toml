@@ -14,13 +14,14 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8"
 bellhop = { path = "../bellhop" }
+kraken = { path = "../kraken" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 output = { path = "../output" }
 clap = { version = "4.5.41", features = ["derive", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 tempfile = "3.20"
-tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
-tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -28,7 +29,9 @@ utoipa = { version = "5.4", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "9", features = ["axum"] }
 
 [dev-dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hdf5 = { package = "hdf5-metno", version = "0.14.1", features = ["static"] }
+sha2 = "0.10.9"
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true

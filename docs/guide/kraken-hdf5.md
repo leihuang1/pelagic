@@ -4,10 +4,15 @@ This is a product adapter for the **currently accepted numerical subset** in
 [kraken-compatibility.md](../kraken/compatibility.md), not completion of its planned
 matrix. It supports legacy `.env/.flp` or [self-contained JSON](../kraken/json.md),
 KRAKEN or KRAKENC, and discrete single/multiple-frequency modes plus supported
-single/multi-profile FIELD. HTTP, modes-only CLI runs, reflection-table
+single/multi-profile FIELD. Modes-only CLI runs, reflection-table
 generation, ray arrivals and time-domain synthesis are
 not provided. Original BroadBand/MunkK passes complete 50/500 Hz modes and
 FIELD through both engines and legacy/JSON CLI-HDF5 at unchanged work ceilings.
+
+[HTTP v2](http.md) accepts JSON only. `POST /v2/kraken/run` streams one
+completed `kraken-result.h5` using the same schema, without a CLI report or
+result directory. `/inputs/json` names the exact request bytes `request.json`.
+The HTTP quota is `KRAKEN_MAX_OUTPUT_BYTES`, default 256 MiB.
 
 ## CLI
 
@@ -86,8 +91,9 @@ and one frequency-block stream, with its ordered solve iterator. The numerical
 
 ## Resource limits and publication
 
-Input limits are unchanged: 1 MiB per UTF-8 file, 1,000 frequencies, and
-5,000,000 total copied case-vector entries. Inputs are read once into bounded
+Input limits are 1 MiB per UTF-8 file, 1,000 frequencies and 5,000,000 total
+copied case-vector entries. [JSON input](../kraken/json.md#limits) separately
+limits expanded titles to 5,000,000 bytes. Inputs are read once into bounded
 snapshots through `input::load_legacy`, parsed through the existing
 `legacy::load_field_cases_with_resources`, and hashed from those exact bytes.
 The returned read-only `FieldInput` keeps frequency cases with every consumed

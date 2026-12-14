@@ -48,6 +48,7 @@ pub struct SimulationLimits {
     pub max_total_arrivals: usize,
     pub max_eigenrays: usize,
     pub max_total_eigenray_points: usize,
+    /// Source–receiver cells across a field, arrivals or eigenray result.
     pub max_field_cells: usize,
 }
 
@@ -141,18 +142,18 @@ fn run_inner(
         .ok_or_else(|| resource_report(case, "ray count overflowed"))?;
     let receiver_count = checked_receiver_count(case)
         .ok_or_else(|| resource_report(case, "receiver count overflowed"))?;
-    let requested_field_cells = if field_run {
+    let requested_cells = if case.environment.run.kind == RunKind::Rays {
+        0
+    } else {
         receiver_count
             .checked_mul(case.environment.positions.source_depths_m.len())
-            .ok_or_else(|| resource_report(case, "field cell count overflowed"))?
-    } else {
-        0
+            .ok_or_else(|| resource_report(case, "receiver cell count overflowed"))?
     };
-    if requested_field_cells > limits.max_field_cells {
+    if requested_cells > limits.max_field_cells {
         return Err(resource_report(
             case,
             &format!(
-                "simulation requests {requested_field_cells} field cells; limit is {}",
+                "simulation requests {requested_cells} source-receiver cells; limit is {}",
                 limits.max_field_cells
             ),
         ));

@@ -11,7 +11,7 @@ use kraken::{
     Case, FieldCase, FieldPropagation, ModeAddition, ModeSet, ModeSolver, PressureField,
     ProfileSimulationResult, SourceGeometry,
 };
-use native_output::kraken::stream;
+use native_output::kraken::stream::{self, BlockWriter};
 pub use native_output::kraken::stream::{RunError, RunSummary};
 use sha2::{Digest, Sha256};
 
@@ -22,7 +22,7 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 
 fn check_field_payload(cases: &[FieldCase], max_output_bytes: u64) -> Result<(), RunError> {
     if max_output_bytes == 0 {
-        return Err(RunError::Output("max_output_bytes must be positive".into()));
+        return Err(RunError::Limit("max_output_bytes must be positive".into()));
     }
     // Admit the known FIELD payload before doing numerical work. Modes are charged
     // as they are written, because their counts are not known before solving.
@@ -36,7 +36,7 @@ fn check_field_payload(cases: &[FieldCase], max_output_bytes: u64) -> Result<(),
         )
     });
     if pressure_bytes.is_none_or(|bytes| bytes > max_output_bytes) {
-        return Err(RunError::Output(format!(
+        return Err(RunError::Limit(format!(
             "FIELD payload exceeds {max_output_bytes} bytes"
         )));
     }
@@ -64,42 +64,58 @@ pub fn run_directory(
     super::directory::publish(output, &consumed, Some(maximum), sync_policy, |scratch| {
         let inputs = input.snapshots();
         if format.hdf5() {
-            run_with_hdf5(cases, inputs, scratch, &stem, format, maximum)
+            with_hdf5(
+                input,
+                &scratch.join(format!("{stem}.h5")),
+                maximum,
+                |blocks| stream::run(cases, inputs, scratch, &stem, format, maximum, blocks),
+            )
         } else {
             stream::run(cases, inputs, scratch, &stem, format, maximum, &mut ())
         }
     })
 }
 
-/// The HDF5 layout around the stream: its header precedes the run report, and its totals follow
-/// the last block.
-fn run_with_hdf5(
-    cases: &[FieldCase],
-    inputs: &[InputSnapshot],
-    root: &Path,
-    stem: &str,
-    format: super::directory::Format,
+/// Solve into a new private file without publishing a directory or writing a report.
+/// The caller owns cleanup, including after an error.
+/// # Errors
+/// Returns the first solver, quota or file error.
+pub fn write_hdf5(input: &FieldInput, path: &Path, maximum: u64) -> Result<RunSummary, RunError> {
+    check_field_payload(input.cases(), maximum)?;
+    let summary = with_hdf5(input, path, maximum, |blocks| {
+        stream::for_each_block(input.cases(), |index, case, result| {
+            blocks.write_block(index, case, result)?;
+            blocks.check_block()
+        })
+    })?;
+    check_size(path, maximum)?;
+    Ok(summary)
+}
+
+fn with_hdf5(
+    input: &FieldInput,
+    path: &Path,
     maximum: u64,
+    run: impl FnOnce(&mut Blocks<'_>) -> Result<RunSummary, RunError>,
 ) -> Result<RunSummary, RunError> {
-    let path = root.join(format!("{stem}.h5"));
-    let file = File::create_excl(&path).map_err(hdf5_error)?;
+    let file = File::create_excl(path).map_err(hdf5_error)?;
     let mut budget = Budget {
         payload: 0,
         maximum,
     };
-    write_header(&file, cases, inputs, &mut budget)?;
-    check_file(&file, &path, maximum)?;
+    write_header(&file, input.cases(), input.snapshots(), &mut budget)?;
+    check_file(&file, path, maximum)?;
     let mut blocks = Blocks {
         frequencies: file.create_group("frequencies").map_err(hdf5_error)?,
         budget,
         file: &file,
-        path: &path,
+        path,
     };
-    let summary = stream::run(cases, inputs, root, stem, format, maximum, &mut blocks)?;
+    let summary = run(&mut blocks)?;
     drop(blocks);
     write_scalar_attribute(&file, "mode_count", &summary.mode_count)?;
     write_scalar_attribute(&file, "pressure_count", &summary.pressure_count)?;
-    check_file(&file, &path, maximum)?;
+    check_file(&file, path, maximum)?;
     file.close().map_err(hdf5_error)?;
     Ok(summary)
 }
@@ -112,13 +128,13 @@ struct Blocks<'a> {
     path: &'a Path,
 }
 
-impl stream::BlockWriter for Blocks<'_> {
+impl BlockWriter for Blocks<'_> {
     fn write_block(
         &mut self,
         index: usize,
         case: &FieldCase,
         result: &ProfileSimulationResult,
-    ) -> Result<(), String> {
+    ) -> Result<(), RunError> {
         let group = self
             .frequencies
             .create_group(&index.to_string())
@@ -128,7 +144,7 @@ impl stream::BlockWriter for Blocks<'_> {
         check_file(self.file, self.path, maximum)
     }
 
-    fn check_block(&mut self) -> Result<(), String> {
+    fn check_block(&mut self) -> Result<(), RunError> {
         // Closing the block's group leaves metadata for this flush, which can grow the file. Keep it
         // out of write_block: the native and directory quotas must see the file before that growth.
         check_file(self.file, self.path, self.budget.maximum)
@@ -145,22 +161,30 @@ struct Budget {
 }
 
 impl Budget {
-    fn reserve(&mut self, bytes: u64) -> Result<(), String> {
+    fn reserve(&mut self, bytes: u64) -> Result<(), RunError> {
         self.payload = self
             .payload
             .checked_add(bytes)
             .filter(|&n| n <= self.maximum)
-            .ok_or_else(|| format!("dataset payload exceeds {} bytes", self.maximum))?;
+            .ok_or_else(|| {
+                RunError::Limit(format!("dataset payload exceeds {} bytes", self.maximum))
+            })?;
         Ok(())
     }
 }
 
-fn check_file(file: &File, path: &Path, maximum: u64) -> Result<(), String> {
+fn check_file(file: &File, path: &Path, maximum: u64) -> Result<(), RunError> {
     // ponytail: physical quota checked after header/profile/frequency flushes; a bounded HDF5 VFD
     // is needed for a strict in-write disk quota, not for sequential bounded results.
     file.flush().map_err(hdf5_error)?;
+    check_size(path, maximum)
+}
+
+fn check_size(path: &Path, maximum: u64) -> Result<(), RunError> {
     if fs::metadata(path).map_err(|error| error.to_string())?.len() > maximum {
-        return Err(format!("HDF5 file exceeds {maximum} bytes"));
+        return Err(RunError::Limit(format!(
+            "HDF5 file exceeds {maximum} bytes"
+        )));
     }
     Ok(())
 }
@@ -170,7 +194,7 @@ fn write_header(
     cases: &[FieldCase],
     inputs: &[InputSnapshot],
     budget: &mut Budget,
-) -> Result<(), String> {
+) -> Result<(), RunError> {
     write_scalar_attribute(file, "schema_version", &SCHEMA_VERSION)?;
     write_string_attribute(file, "schema_name", "kraken")?;
     write_string_attribute(
@@ -232,7 +256,7 @@ fn write_frequency(
     budget: &mut Budget,
     file: &File,
     path: &Path,
-) -> Result<(), String> {
+) -> Result<(), RunError> {
     write_string_attribute(group, "title", &case.profiles()[0].title)?;
     write_profile_metadata(group, &case.profiles()[0], budget)?;
     write_modes(group, &result.modes[0], budget)?;
@@ -278,7 +302,7 @@ fn write_frequency(
 }
 
 #[allow(clippy::too_many_lines)] // Keep each profile's material and interface metadata together.
-fn write_profile_metadata(group: &Group, case: &Case, budget: &mut Budget) -> Result<(), String> {
+fn write_profile_metadata(group: &Group, case: &Case, budget: &mut Budget) -> Result<(), RunError> {
     write_scalar_attribute(group, "frequency_hz", &case.frequency_hz)?;
     write_string_attribute(
         group,
@@ -396,7 +420,7 @@ fn write_profile_metadata(group: &Group, case: &Case, budget: &mut Budget) -> Re
 }
 
 #[allow(clippy::too_many_lines)] // Keep finite-elastic metadata and its sampled profile together.
-fn write_elastic_layers(group: &Group, case: &Case, budget: &mut Budget) -> Result<(), String> {
+fn write_elastic_layers(group: &Group, case: &Case, budget: &mut Budget) -> Result<(), RunError> {
     write_scalar_attribute(
         group,
         "finite_elastic_layer_count",
@@ -559,7 +583,7 @@ fn write_elastic_half_spaces(group: &Group, case: &Case) -> Result<(), String> {
     Ok(())
 }
 
-fn write_modes(group: &Group, result: &ModeSet, budget: &mut Budget) -> Result<(), String> {
+fn write_modes(group: &Group, result: &ModeSet, budget: &mut Budget) -> Result<(), RunError> {
     let modes = group.create_group("modes").map_err(hdf5_error)?;
     let count = result.modes.len();
     let depths = &result.sampled_depths_m;
@@ -642,7 +666,7 @@ fn write_modes(group: &Group, result: &ModeSet, budget: &mut Budget) -> Result<(
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn write_field(group: &Group, result: &PressureField, budget: &mut Budget) -> Result<(), String> {
+fn write_field(group: &Group, result: &PressureField, budget: &mut Budget) -> Result<(), RunError> {
     let field = group.create_group("field").map_err(hdf5_error)?;
     write_string_attribute(
         &field,
@@ -691,14 +715,14 @@ fn dataset<T: H5Type + Copy + Into<f64>>(
     shape: &[usize],
     unit: &str,
     budget: &mut Budget,
-) -> Result<(), String> {
+) -> Result<(), RunError> {
     if values.iter().any(|&value| !value.into().is_finite()) {
-        return Err(format!("non-finite output in {name}"));
+        return Err(RunError::Output(format!("non-finite output in {name}")));
     }
     budget.reserve(
         (values.len() as u64)
             .checked_mul(std::mem::size_of::<T>() as u64)
-            .ok_or("dataset byte count overflow")?,
+            .ok_or_else(|| RunError::Limit("dataset byte count overflow".into()))?,
     )?;
     let data = group
         .new_dataset::<T>()
@@ -706,5 +730,6 @@ fn dataset<T: H5Type + Copy + Into<f64>>(
         .create(name)
         .map_err(hdf5_error)?;
     data.write_raw(values).map_err(hdf5_error)?;
-    write_string_attribute(&data, "unit", unit)
+    write_string_attribute(&data, "unit", unit)?;
+    Ok(())
 }

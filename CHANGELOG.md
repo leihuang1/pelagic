@@ -7,6 +7,27 @@ in the [interface contract](docs/development/interface-contract.md).
 
 ## Unreleased
 
+- `pelagic-server` now serves BELLHOP and KRAKEN/KRAKENC together. Both
+  support validation, complete HDF5 downloads and JSON pressure fields.
+  BELLHOP also returns arrivals and KRAKEN returns per-profile modes. Timeouts
+  request cooperative cancellation; completed files stream to the client.
+
+**Compatibility**
+
+- **Breaking (next minor release):** [HTTP v2](docs/guide/http.md#migration-from-v1)
+  replaces `/v1/<operation>` with `/v2/bellhop/<operation>` and adds
+  `/v2/kraken/{validate,run,field,modes}`. Focused JSON v2 groups results in
+  `frequencies`, with separate pressure axes and arrays. Diagnostics use
+  `source`, not `location`. Regenerate clients from `/openapi.json`.
+- Shared server variables move from `BELLHOP_*` to `PELAGIC_SERVER_*`,
+  including `AUTH_TOKEN`. Retired variables prevent startup.
+  `KRAKEN_MAX_OUTPUT_BYTES` defaults to 256 MiB; KRAKEN requests are capped at 1 MiB.
+- Across adapters, BELLHOP now checks the source–receiver cell limit for arrivals
+  and eigenrays as well as fields (`BELLHOP_MAX_FIELD_CELLS` on the server).
+  KRAKEN JSON rejects more than 5,000,000 expanded title bytes with `KR0201`,
+  separately from the input value budget. Case and HDF5 schema versions and the
+  CLI diagnostics protocol are unchanged.
+
 ## 0.6.5 — 2026-12-10
 
 - **Faster BELLHOP ray tracing, parallel replay and Cartesian coherent fields.**

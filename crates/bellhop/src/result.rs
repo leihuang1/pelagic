@@ -19,18 +19,22 @@ impl FieldGrid<'_> {
         }
     }
 
+    /// One row along range, or the paired receivers at depth index zero.
+    /// # Panics
+    /// Panics if `source` is out of bounds.
+    pub fn row(&self, source: usize, depth: usize) -> impl Iterator<Item = Complex32> + Clone + '_ {
+        self.sources[source]
+            .samples
+            .iter()
+            .skip(depth)
+            .step_by(self.depths)
+            .map(|p| p.pressure)
+    }
+
     /// Depth-major values shared by native SHD and in-memory language arrays.
     pub fn pressures(&self) -> impl Iterator<Item = Complex32> + '_ {
-        self.sources.iter().flat_map(move |source| {
-            (0..self.depths).flat_map(move |depth| {
-                source
-                    .samples
-                    .iter()
-                    .skip(depth)
-                    .step_by(self.depths)
-                    .map(|p| p.pressure)
-            })
-        })
+        (0..self.sources.len())
+            .flat_map(move |source| (0..self.depths).flat_map(move |depth| self.row(source, depth)))
     }
 }
 

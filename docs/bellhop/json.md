@@ -126,6 +126,11 @@ Every boundary also takes:
 - `receivers.grid`: `rectilinear` (default) or `irregular`. An irregular grid
   pairs each depth with one range.
 
+For fields, arrivals and eigenrays the solver allows 20,000,000 source–receiver
+cells by default. Multiply the number of sources by the number of depth/range
+pairs (all combinations for a rectilinear grid). Ray traces do not allocate
+receiver cells. The [HTTP service](../guide/http.md#configuration) can override this limit.
+
 ### `bellhop`
 
 | Field | Meaning |

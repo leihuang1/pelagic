@@ -140,22 +140,22 @@ impl<F: FnMut(Step) -> Result<(), String>> BlockWriter for Recorder<'_, F> {
         index: usize,
         _: &FieldCase,
         result: &ProfileSimulationResult,
-    ) -> Result<(), String> {
+    ) -> Result<(), RunError> {
         self.modes += result
             .modes
             .iter()
             .map(|m| m.modes.len() as u64)
             .sum::<u64>();
         self.pressures += result.field.pressure.len() as u64;
-        self.record(Written(index))
+        self.record(Written(index)).map_err(RunError::Output)
     }
 
-    fn check_block(&mut self) -> Result<(), String> {
+    fn check_block(&mut self) -> Result<(), RunError> {
         let index = match self.seen.last().map(|seen| seen.step) {
             Some(Written(index)) => index,
             step => panic!("check_block after {step:?}"),
         };
-        self.record(Checked(index))
+        self.record(Checked(index)).map_err(RunError::Output)
     }
 
     fn refresh_quota(&self, quota: &mut native_output::directory::Quota) -> Result<(), String> {

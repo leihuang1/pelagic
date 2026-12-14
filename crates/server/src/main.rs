@@ -20,44 +20,53 @@ static DEFAULTS: LazyLock<ServerConfig> = LazyLock::new(ServerConfig::default);
 #[command(
     name = "pelagic-server",
     version,
-    about = "Pelagic synchronous JSON/HDF5 HTTP service for BELLHOP"
+    about = "Pelagic HTTP v2 service for BELLHOP and KRAKEN/KRAKENC"
 )]
 struct Args {
     /// Address on which to accept HTTP connections.
-    #[arg(long, env = "BELLHOP_LISTEN", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "PELAGIC_SERVER_LISTEN", default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
 
     /// Maximum number of requests admitted to blocking simulation work.
-    #[arg(long, env = "BELLHOP_WORKERS", default_value_t = DEFAULTS.workers)]
+    #[arg(long, env = "PELAGIC_SERVER_WORKERS", default_value_t = DEFAULTS.workers)]
     workers: usize,
 
     /// Threads for each admitted simulation. Results are identical for any count.
-    #[arg(long, env = "BELLHOP_SOLVER_THREADS", default_value_t = DEFAULTS.solver_threads)]
+    #[arg(long, env = "PELAGIC_SERVER_SOLVER_THREADS", default_value_t = DEFAULTS.solver_threads)]
     solver_threads: NonZeroUsize,
 
-    /// End-to-end request timeout, including time spent waiting for a worker.
+    /// Timeout through response preparation, including queueing but not download time.
     #[arg(
         long,
-        env = "BELLHOP_REQUEST_TIMEOUT_SECONDS",
+        env = "PELAGIC_SERVER_REQUEST_TIMEOUT_SECONDS",
         default_value_t = DEFAULTS.request_timeout.as_secs()
     )]
     request_timeout_seconds: u64,
 
-    /// Maximum JSON request-body size.
-    #[arg(long, env = "BELLHOP_MAX_BODY_BYTES", default_value_t = DEFAULTS.max_body_bytes)]
+    /// Maximum JSON request-body size in bytes. KRAKEN is also capped at 1 MiB.
+    #[arg(long, env = "PELAGIC_SERVER_MAX_BODY_BYTES", default_value_t = DEFAULTS.max_body_bytes)]
     max_body_bytes: usize,
 
     /// Maximum serialized size of a JSON simulation response.
     #[arg(
         long,
-        env = "BELLHOP_MAX_JSON_RESPONSE_BYTES",
+        env = "PELAGIC_SERVER_MAX_JSON_RESPONSE_BYTES",
         default_value_t = DEFAULTS.max_json_response_bytes
     )]
     max_json_response_bytes: usize,
 
     /// Optional static bearer token. TLS must be terminated externally.
-    #[arg(long, env = "BELLHOP_AUTH_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "PELAGIC_SERVER_AUTH_TOKEN", hide_env_values = true)]
     auth_token: Option<String>,
+
+    /// Maximum KRAKEN HDF5 payload and file size in bytes.
+    #[arg(
+        long,
+        env = "KRAKEN_MAX_OUTPUT_BYTES",
+        default_value_t = DEFAULTS.kraken_max_output_bytes,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    kraken_max_output_bytes: u64,
 
     /// Maximum launch rays across all source depths.
     #[arg(long, env = "BELLHOP_MAX_RAYS", default_value_t = DEFAULTS.simulation_limits.max_rays)]
@@ -95,7 +104,7 @@ struct Args {
     )]
     max_total_arrivals: usize,
 
-    /// Maximum pressure-field receiver cells.
+    /// Maximum source-receiver cells in a field, arrivals or eigenray result.
     #[arg(
         long,
         env = "BELLHOP_MAX_FIELD_CELLS",
@@ -127,6 +136,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         request_timeout: Duration::from_secs(args.request_timeout_seconds),
         max_body_bytes: args.max_body_bytes,
         max_json_response_bytes: args.max_json_response_bytes,
+        kraken_max_output_bytes: args.kraken_max_output_bytes,
         simulation_limits: limits,
         solver_threads: args.solver_threads,
         auth_token: args.auth_token,
@@ -146,6 +156,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn validate_args(args: &Args) -> Result<(), io::Error> {
+    for suffix in [
+        "LISTEN",
+        "WORKERS",
+        "SOLVER_THREADS",
+        "REQUEST_TIMEOUT_SECONDS",
+        "MAX_BODY_BYTES",
+        "MAX_JSON_RESPONSE_BYTES",
+        "AUTH_TOKEN",
+    ] {
+        if std::env::var_os(format!("BELLHOP_{suffix}")).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("replace BELLHOP_{suffix} with PELAGIC_SERVER_{suffix} for HTTP v2"),
+            ));
+        }
+    }
+    if args
+        .auth_token
+        .as_ref()
+        .is_some_and(|token| token.trim().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--auth-token must not be empty",
+        ));
+    }
     if args.request_timeout_seconds == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

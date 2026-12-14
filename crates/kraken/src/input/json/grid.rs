@@ -4,6 +4,11 @@ use std::fmt;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use utoipa::ToSchema;
+use utoipa::openapi::RefOr;
+use utoipa::openapi::schema::{
+    AdditionalProperties, ArrayBuilder, ObjectBuilder, OneOfBuilder, Schema, Type,
+};
 
 /// Most values one generated grid may hold.
 pub const MAX_GRID_COUNT: usize = 1_000_000;
@@ -25,8 +30,42 @@ pub enum Grid {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+impl utoipa::PartialSchema for Grid {
+    fn schema() -> RefOr<Schema> {
+        let number = || ObjectBuilder::new().schema_type(Type::Number);
+        OneOfBuilder::new()
+            .item(number())
+            .item(ArrayBuilder::new().items(number()))
+            .item(
+                ObjectBuilder::new()
+                    .additional_properties(Some(AdditionalProperties::FreeForm(false)))
+                    .property("from", number())
+                    .property("to", number())
+                    .property(
+                        "count",
+                        ObjectBuilder::new()
+                            .schema_type(Type::Integer)
+                            .minimum(Some(1))
+                            .maximum(Some(MAX_GRID_COUNT)),
+                    )
+                    .property("unit", GridUnit::schema())
+                    .required("from")
+                    .required("to")
+                    .required("count"),
+            )
+            .into()
+    }
+}
+
+impl ToSchema for Grid {
+    fn name() -> std::borrow::Cow<'static, str> {
+        "KrakenGrid".into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = KrakenGridUnit)]
 pub enum GridUnit {
     #[default]
     M,

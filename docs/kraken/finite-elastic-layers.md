@@ -147,5 +147,5 @@ no new parity waiver is added.
 Separate [multi-profile FIELD](field.md) and
 [JSON](json.md) capabilities are already implemented within their
 published limits. This block does not certify every branch-sensitive spectrum,
-all mathematical roots or an elastic multi-profile combination matrix; HTTP,
+all mathematical roots or an elastic multi-profile combination matrix;
 BOUNCE generation, elastic displacement and time-domain products are not added.

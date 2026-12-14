@@ -192,7 +192,7 @@ fn located(error: &RunError) -> Vec<kraken::Diagnostic> {
             frequency_hz: _,
             report,
         } => report.in_frequency(*frequency_index),
-        RunError::Output(message) => vec![kraken::Diagnostic::new(
+        RunError::Limit(message) | RunError::Output(message) => vec![kraken::Diagnostic::new(
             "KR0402", message, "output", "<output>", 1, 1,
         )],
     }
@@ -202,7 +202,7 @@ fn exit_code(error: &RunError) -> u8 {
     match error {
         RunError::Input(_) => 2,
         RunError::Simulation { .. } => 3,
-        RunError::Output(_) => 4,
+        RunError::Limit(_) | RunError::Output(_) => 4,
     }
 }
 

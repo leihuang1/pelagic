@@ -7,7 +7,7 @@ meanings, and avoid the listed alternatives. For structure, see
 
 BELLHOP and KRAKEN/KRAKENC are independent **Modules**, with separate models,
 numerical implementations, JSON schemas and HDF5 schemas. The `pelagic` CLI,
-the BELLHOP-only `pelagic-server`, the in-process Python binding and the
+the `pelagic-server` HTTP service, the in-process Python binding and the
 CLI-driven MATLAB/Octave toolbox are **Adapters** over them. Adapters share each
 Module's JSON contract (schema version 2) and Rust validation, and add no physics.
 

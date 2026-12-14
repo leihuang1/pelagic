@@ -57,8 +57,10 @@ schema decision.
   each profile and `(P + sum(C))*F` within it overall. JSON requires `sum(V)*F` within
   it, and `FieldCase::new` also requires `P + sum(C)` within it at each frequency; only
   JSON reaches that check, and only at `F = 1`. Either input can reject what the other
-  accepts. An ENV that only JSON rejects has `P >= 2`. It runs from the CLI and `export`
-  prints its document, since `export` does not reload it, but that document fails to
+  accepts. Rejection only by JSON on the value budget requires `P >= 2`. JSON also
+  caps `F * sum(profile title bytes)` separately at 5,000,000, even for `P = 1`.
+  An ENV over either JSON budget runs from the CLI and `export` prints its
+  document, since `export` does not reload it, but that document fails to
   load with KR0201. Python loads an ENV through that document, so it rejects the same
   ENV outright.
 - **Empty biological list.** JSON accepts `"layers": []`. ENV count `0` gets KR0201

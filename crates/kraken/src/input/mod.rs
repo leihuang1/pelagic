@@ -187,6 +187,24 @@ pub fn load_reader(
     )
 }
 
+/// Load a self-contained HTTP body, retaining the exact bytes as `request.json`.
+/// # Errors
+/// Returns the JSON size, syntax or case diagnostics.
+pub fn load_request(bytes: &[u8]) -> Result<FieldInput, DiagnosticReport> {
+    let path = Path::new("request.json");
+    let source = std::str::from_utf8(bytes).map_err(|error| {
+        DiagnosticReport::one(Diagnostic::new(
+            "KR0103",
+            error.to_string(),
+            "json",
+            path,
+            1,
+            1,
+        ))
+    })?;
+    load_json(source.to_owned(), path, Vec::new(), None).map_err(InputError::into_report)
+}
+
 fn reject_flp(flp: Option<&Path>) -> Result<(), DiagnosticReport> {
     if flp.is_some() {
         return Err(DiagnosticReport::one(Diagnostic::new(

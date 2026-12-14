@@ -33,7 +33,8 @@ pub fn write_hdf5(
     warnings: &[Diagnostic],
 ) -> Result<(), String> {
     let file = File::create(path).map_err(hdf5_error)?;
-    write_hdf5_contents(&file, input_filename, input_bytes, result, warnings)
+    write_hdf5_contents(&file, input_filename, input_bytes, result, warnings)?;
+    file.close().map_err(hdf5_error)
 }
 
 /// Publish CLI artifacts in a result directory. HTTP writes a private file with [`write_hdf5`].
